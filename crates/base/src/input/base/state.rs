@@ -1427,8 +1427,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             return self.transact(edits);
         };
         let result = self.transact(edits);
-        self.undo_manager.join_from(join_point);
-        if self.undo_manager.join_point() == Some(join_point) {
+        // With no change made, the step before keeps its cursors too.
+        if self.undo_manager.join_from(join_point) {
             let cursors: Vec<_> = self.selections.iter().copied().collect();
             self.undo_manager
                 .record_selections(cursors.clone(), cursors);
@@ -7569,10 +7569,17 @@ mod tests {
             view.input.update(cx, |state, cx| {
                 state.transact_joined(|state| state.insert("1 ", window, cx));
                 assert_eq!(state.value(), "1 one");
-                // No change made: the step before stays as it was.
-                state.transact_joined(|_| {});
+                // No change made: the step before stays as it was, and
+                // Redo ends where it ended.
+                let cursor = state.cursor();
+                state.transact_joined(|state| {
+                    state.set_cursor_position(crate::input::Position::new(0, 0), window, cx)
+                });
                 state.undo(&Undo, window, cx);
                 assert_eq!(state.value(), "one");
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "1 one");
+                assert_eq!(state.cursor(), cursor);
             })
         });
     }

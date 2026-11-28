@@ -190,13 +190,14 @@ impl UndoManager {
     /// Fold every entry recorded since `join_point` into the one before it,
     /// so they undo and redo with it as one step. The joined entry keeps the
     /// cursors it was entered with, and ends where the last one ended.
-    pub(super) fn join_from(&mut self, join_point: usize) {
+    /// Whether there was anything to join.
+    pub(super) fn join_from(&mut self, join_point: usize) -> bool {
         if join_point == 0 || self.undo_transactions.len() <= join_point {
-            return;
+            return false;
         }
         let joined = self.undo_transactions.split_off(join_point);
         let Some(first) = self.undo_transactions.last_mut() else {
-            return;
+            return false;
         };
         for entry in joined {
             first.last_batch_len = entry.last_batch_len;
@@ -212,6 +213,7 @@ impl UndoManager {
         // What's typed next starts its own entry: it can't be adjacent to
         // every change joined here.
         self.coalescing_boundary = true;
+        true
     }
 
     /// Push one logical edit, which is one or more changes in application
