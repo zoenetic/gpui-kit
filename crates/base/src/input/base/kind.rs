@@ -27,9 +27,11 @@ use gpui::{Div, Entity, Stateful, Window};
 use ropey::Rope;
 
 use super::decorations::DecorationCollections;
+use super::line_decorations::LineDecorationProviders;
 use super::lsp::{ContextMenuContent, HoverDefinition, InlineCompletion};
+use super::spacers::SpacerProvider;
 use crate::input::{
-    GutterDecoration, HighlightStyleResolver, Inlay, InputEdit, InputHighlighter,
+    GutterDecoration, HighlightStyleResolver, Inlay, InputEdit, InputHighlighter, LineDecoration,
     OverviewRulerDecoration, RangeDecoration, SyntaxContext, TextDecoration,
 };
 use crate::input::{HoverPopoverState, Lsp};
@@ -83,6 +85,12 @@ pub trait InputExtras: Default + 'static {
         Vec::new()
     }
 
+    /// Changes whenever [`Self::decoration_layers`] are set again. Edits that only move
+    /// their ranges leave it as it is.
+    fn decorations_revision(&self) -> u64 {
+        0
+    }
+
     /// Geometric decorations intersecting visible, non-folded buffer spans.
     fn range_decorations(&self, _ranges: &[std::ops::Range<usize>]) -> Vec<&RangeDecoration> {
         Vec::new()
@@ -120,6 +128,30 @@ pub trait InputExtras: Default + 'static {
     /// replaced, extended, cleared or released.
     fn overview_ruler_revision(&self) -> u64 {
         0
+    }
+
+    /// Line decorations for the visible buffer rows, in collection order.
+    fn line_decorations(
+        &self,
+        _rows: std::ops::Range<usize>,
+        _cx: &gpui::App,
+    ) -> Vec<LineDecoration> {
+        Vec::new()
+    }
+
+    /// Whether any line decoration collection has a provider.
+    fn has_line_decorations(&self) -> bool {
+        false
+    }
+
+    /// Whether any line decoration collection's provider has gutter icons.
+    fn has_gutter_icons(&self) -> bool {
+        false
+    }
+
+    /// The provider of the spacers, if one is set.
+    fn spacer_provider(&self) -> Option<Rc<dyn SpacerProvider>> {
+        None
     }
 
     /// Semantic-token styles for a visible range, when an LSP supplies them.
@@ -368,11 +400,25 @@ pub trait InputModeKind: sealed::Sealed + Sized + 'static {
 impl InputModeKind for InputMode {
     const MULTI_LINE: bool = false;
 
-    /// A single-line field needs nothing beyond the shared engine. Masking,
+    /// A single-line field needs little beyond the shared engine. Masking,
     /// validation and number stepping live there: together they are ~120 bytes
     /// and their access sites sit inside the shared edit path, so separating
-    /// them would cost more in dispatch than it saves.
-    type Extras = ();
+    /// them would cost more in dispatch than it saves. It shares the
+    /// textarea's one layer of decorations its owner sets, such as a search
+    /// field colouring the terms it parsed.
+    type Extras = TextareaExtras;
+
+    fn reset_annotations(state: &mut InputBaseState<Self>) {
+        state.extras.decorations.clear();
+    }
+
+    fn adjust_annotations(
+        state: &mut InputBaseState<Self>,
+        range: &std::ops::Range<usize>,
+        new_len: usize,
+    ) {
+        state.extras.adjust_for_edit(range, new_len);
+    }
 }
 impl InputModeKind for TextareaMode {
     const MULTI_LINE: bool = true;
@@ -393,11 +439,13 @@ impl InputModeKind for TextareaMode {
     }
 }
 
-/// What a textarea adds: one layer of text decorations, such as inline marks.
-/// Their ranges follow edits like an editor's decoration collections.
+/// What a textarea and a single-line input add: one layer of text
+/// decorations, such as inline marks. Their ranges follow edits like an
+/// editor's decoration collections.
 #[derive(Default)]
 pub struct TextareaExtras {
     pub(crate) decorations: Vec<TextDecoration>,
+    pub(crate) revision: u64,
 }
 
 impl InputExtras for TextareaExtras {
@@ -407,6 +455,10 @@ impl InputExtras for TextareaExtras {
         } else {
             vec![&self.decorations[..]]
         }
+    }
+
+    fn decorations_revision(&self) -> u64 {
+        self.revision
     }
 }
 // `EditorMode`'s implementation lives with the editor code, next to the
@@ -428,6 +480,8 @@ pub struct EditorExtras {
     pub(crate) unnumbered_starts: Vec<usize>,
     pub(crate) overview_ruler_decorations: DecorationCollections<OverviewRulerDecoration>,
     pub(crate) inlays: DecorationCollections<Inlay>,
+    pub(crate) line_decorations: LineDecorationProviders,
+    pub(crate) spacer_provider: Option<Rc<dyn SpacerProvider>>,
     pub(crate) inline_completion: InlineCompletion,
     pub(crate) context_menu_content: ContextMenuContent,
     pub(crate) hover_popover: Option<HoverPopoverState>,
@@ -447,6 +501,8 @@ impl Default for EditorExtras {
             unnumbered_starts: Vec::new(),
             overview_ruler_decorations: DecorationCollections::default(),
             inlays: DecorationCollections::default(),
+            line_decorations: LineDecorationProviders::default(),
+            spacer_provider: None,
             inline_completion: InlineCompletion::default(),
             context_menu_content: ContextMenuContent::default(),
             hover_popover: None,

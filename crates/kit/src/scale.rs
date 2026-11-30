@@ -373,8 +373,11 @@ impl Platform for ScaledPlatform {
     fn show_system_notification(&self, notification: SystemNotification) {
         self.0.show_system_notification(notification)
     }
-    fn dismiss_system_notification(&self, tag: &str) {
+    fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
         self.0.dismiss_system_notification(tag)
+    }
+    fn debug_state(&self) -> serde_json::Value {
+        self.0.debug_state()
     }
     fn on_system_notification_response(
         &self,
@@ -517,6 +520,10 @@ impl PlatformWindow for ScaledWindow {
     fn set_traffic_light_position(&self, position: Point<Pixels>) {
         self.0.set_traffic_light_position(outward(position))
     }
+    #[cfg(target_os = "macos")]
+    fn set_native_titlebar_visibility(&self, visible: bool) {
+        self.0.set_native_titlebar_visibility(visible)
+    }
     fn show_window_menu(&self, position: Point<Pixels>) {
         self.0.show_window_menu(outward(position))
     }
@@ -628,6 +635,9 @@ impl PlatformWindow for ScaledWindow {
     fn is_fullscreen(&self) -> bool {
         self.0.is_fullscreen()
     }
+    fn debug_state(&self) -> serde_json::Value {
+        self.0.debug_state()
+    }
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         self.0.frame_waker()
     }
@@ -663,6 +673,30 @@ impl PlatformWindow for ScaledWindow {
     }
     fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.on_button_layout_changed(callback)
+    }
+    unsafe fn attach_native_view(
+        &self,
+        id: NativeViewId,
+        view: std::ptr::NonNull<std::ffi::c_void>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        // SAFETY: the caller's guarantees about `view` pass through unchanged.
+        unsafe { self.0.attach_native_view(id, view) }
+    }
+    fn set_focused_native_view(&self, id: Option<NativeViewId>) {
+        self.0.set_focused_native_view(id)
+    }
+    fn on_hit_test_native_view(
+        &self,
+        mut callback: Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>,
+    ) {
+        self.0
+            .on_hit_test_native_view(Box::new(move |position| callback(inward(position))))
+    }
+    fn on_native_view_focused(&self, callback: Box<dyn FnMut(NativeViewId)>) {
+        self.0.on_native_view_focused(callback)
+    }
+    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
+        self.0.on_key_down_before_native_view(callback)
     }
     fn draw(&self, scene: &Scene) {
         self.0.draw(scene)

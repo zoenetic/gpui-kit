@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     rc::Rc,
     sync::{
         Arc,
@@ -12,9 +12,9 @@ use std::{
 use gpui::{HighlightStyle, SharedString, Task};
 use gpui_base::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit as BaseInputEdit, InputHighlighter,
-    InputHighlighterFactory,
+    InputHighlighterFactory, RopeExt as _,
 };
-use ropey::Rope;
+use ropey::{LineType, Rope};
 use tree_sitter::{InputEdit, ParseOptions, Point};
 
 use super::{
@@ -106,16 +106,21 @@ impl TreeSitterInputHighlighter {
                     }
                     // `cancel` only reaches the host parse, so each injection layer
                     // keeps its fixed budget here, as before.
-                    let injections = injection_data.map_or_else(Default::default, |data| {
-                        SyntaxHighlighter::compute_injection_layers(
-                            data,
-                            &tree,
-                            &text,
-                            Some(INJECTION_PARSE_TIMEOUT),
-                        )
-                    });
+                    // The query is unbounded here: off the main thread it runs to
+                    // completion.
+                    let injections = injection_data
+                        .and_then(|data| {
+                            SyntaxHighlighter::compute_injection_layers(
+                                data,
+                                &tree,
+                                &text,
+                                Some(INJECTION_PARSE_TIMEOUT),
+                                None,
+                            )
+                        })
+                        .unwrap_or_default();
                     let folds = if folding {
-                        extract_fold_ranges(&tree)
+                        extract_fold_ranges(&tree, &text)
                     } else {
                         Vec::new()
                     };
@@ -208,19 +213,23 @@ impl InputHighlighter for TreeSitterInputHighlighter {
     ) -> Vec<(Range<usize>, HighlightStyle)> {
         self.inner.borrow().styles(range, resolver)
     }
-    fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
+    fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
         self.inner
             .borrow()
             .tree()
-            .map(extract_fold_ranges)
+            .map(|tree| extract_fold_ranges(tree, text))
             .unwrap_or_default()
     }
 
-    fn fold_ranges_for_edit(&self, range: Range<usize>, _: &Rope) -> Vec<FoldRange> {
+    fn fold_ranges_for_edit(&self, range: Range<usize>, text: &Rope) -> Vec<FoldRange> {
+        // `adjust_folds_for_edit` drops every candidate whose lines touch the
+        // edit, so the re-extraction covers those lines, not just its bytes.
+        let start_row = text.offset_to_point(range.start).row;
+        let end_row = text.offset_to_point(range.end.min(text.len())).row;
         self.inner
             .borrow()
             .tree()
-            .map(|tree| extract_fold_ranges_in_range(tree, range))
+            .map(|tree| extract_fold_ranges_in_rows(tree, text, start_row..=end_row))
             .unwrap_or_default()
     }
 }
@@ -236,89 +245,158 @@ fn to_tree_sitter_edit(edit: BaseInputEdit) -> InputEdit {
     }
 }
 
-/// The line a fold over `node` ends on, which stays visible.
-///
-/// A node that closes with a bracket keeps that line in view, so a folded
-/// block reads `fn f() {` … `}`. One that doesn't, such as a list of imports
-/// or a block that ends with its last statement, folds through its own last
-/// line, and the line after it stays in view instead.
-fn fold_end(node: tree_sitter::Node, last_row: usize) -> usize {
-    let end = node.end_position();
-    // The node's last token.
-    let mut last = node;
-    while let Some(child) = last.child(last.child_count().saturating_sub(1) as u32) {
-        last = child;
-    }
-    let closed = end.column == 0 || matches!(last.kind(), "}" | ")" | "]" | ">");
-    if closed || end.row >= last_row {
-        end.row
-    } else {
-        end.row + 1
-    }
+fn extract_fold_ranges(tree: &tree_sitter::Tree, text: &Rope) -> Vec<FoldRange> {
+    extract_fold_ranges_in_rows(tree, text, 0..=usize::MAX)
 }
 
-fn extract_fold_ranges(tree: &tree_sitter::Tree) -> Vec<FoldRange> {
-    extract_fold_ranges_in_range(tree, 0..usize::MAX)
-}
-
-fn extract_fold_ranges_in_range(
+/// Fold ranges of the nodes whose rows intersect `rows`. A fold can end on the row after
+/// its node (see [`fold_range_for_node`]), so that row counts as one of the node's.
+fn extract_fold_ranges_in_rows(
     tree: &tree_sitter::Tree,
-    byte_range: Range<usize>,
+    text: &Rope,
+    rows: RangeInclusive<usize>,
 ) -> Vec<FoldRange> {
     fn collect(
         node: tree_sitter::Node,
-        bytes: &Range<usize>,
-        last_row: usize,
+        text: &Rope,
+        rows: &RangeInclusive<usize>,
         ranges: &mut Vec<FoldRange>,
     ) {
-        if node.end_byte() <= bytes.start || node.start_byte() >= bytes.end {
-            return;
-        }
         let start = node.start_position().row;
-        let end = fold_end(node, last_row);
-        if end.saturating_sub(start) < 2 {
+        let end = node.end_position().row;
+        // A node on one row has no child that spans two rows.
+        if end == start || end + 1 < *rows.start() || start > *rows.end() {
             return;
         }
-        ranges.push(FoldRange::new(start, end));
+        if let Some(range) = fold_range_for_node(node, text) {
+            ranges.push(range);
+        }
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            collect(child, bytes, last_row, ranges);
+            collect(child, text, rows, ranges);
         }
     }
 
     let root = tree.root_node();
-    let last_row = root.end_position().row;
     let mut ranges = Vec::new();
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
-        collect(child, &byte_range, last_row, &mut ranges);
+        collect(child, text, &rows, &mut ranges);
     }
     ranges.sort_by_key(|range| range.start_line);
     ranges.dedup_by_key(|range| range.start_line);
     ranges
 }
 
-#[cfg(all(test, feature = "tree-sitter-kotlin", feature = "tree-sitter-rust"))]
-mod tests {
-    use super::extract_fold_ranges;
-    use gpui_base::input::FoldRange;
+/// The fold of a multi-row node. The node's last row goes with the fold (hidden), unless it
+/// closes a bracket that the first row opens (`FROM (` … `) t;`: the closer stays visible, as
+/// VS Code and Zed do) or more code follows the node on that row (`) t; SELECT 1`).
+fn fold_range_for_node(node: tree_sitter::Node, text: &Rope) -> Option<FoldRange> {
+    let start = node.start_position().row;
+    let end = node.end_position().row;
+    let start_line = text.get_line(start, LineType::LF)?.to_string();
+    let end_line = text.get_line(end, LineType::LF)?.to_string();
+    let line_start = text.line_to_byte_idx(end, LineType::LF);
+    let rest = end_line.get(node.end_byte().checked_sub(line_start)?..)?;
+    if closes_opened_bracket(&start_line, &end_line) || has_code_after(rest) {
+        (end - start >= 2).then(|| FoldRange::new(start, end))
+    } else {
+        Some(FoldRange::new(start, end + 1))
+    }
+}
 
-    fn folds(language: tree_sitter::Language, text: &str) -> Vec<FoldRange> {
-        let mut parser = tree_sitter::Parser::new();
-        parser.set_language(&language).unwrap();
-        extract_fold_ranges(&parser.parse(text, None).unwrap())
+/// The first row ends with an opening bracket and the last row starts with its closer.
+fn closes_opened_bracket(first_row: &str, last_row: &str) -> bool {
+    let Some(open) = first_row.trim_end().chars().last() else {
+        return false;
+    };
+    let close = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        _ => return false,
+    };
+    last_row.trim_start().starts_with(close)
+}
+
+/// Text after a node on its last row is code, not just separators or a trailing comment.
+fn has_code_after(rest: &str) -> bool {
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ';' || c == ',');
+    !(rest.is_empty() || rest.starts_with("--") || rest.starts_with("//") || rest.starts_with('#'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fold ranges of `source` parsed as `language`, as `(start_line, end_line)`.
+    fn fold_spans(language: &str, source: &str) -> Vec<(usize, usize)> {
+        let text = Rope::from(source);
+        let mut highlighter = SyntaxHighlighter::new(language);
+        highlighter.update(None, &text, None);
+        let tree = highlighter
+            .tree()
+            .expect("the highlighter parsed the source");
+        extract_fold_ranges(tree, &text)
+            .iter()
+            .map(|range| (range.start_line, range.end_line))
+            .collect()
     }
 
-    /// A block closed by a bracket keeps the bracket's line in view; a list
-    /// of imports, which has none, folds through its last import.
     #[test]
-    fn test_fold_ranges_end_after_unbracketed_nodes() {
-        let kotlin = "package a\n\nimport a.B\nimport a.C\nimport a.D\n\nclass A\n";
-        let ranges = folds(tree_sitter_kotlin_sg::LANGUAGE.into(), kotlin);
-        assert!(ranges.contains(&FoldRange::new(2, 5)), "{ranges:?}");
+    fn statement_without_brackets_hides_its_last_line() {
+        // `WHERE id = 1;` is the last row of the statement and of the WHERE clause,
+        // so both folds hide it.
+        assert_eq!(
+            fold_spans("sql", "SELECT id\nFROM users\nWHERE id = 1;\n"),
+            [(0, 3), (1, 3)]
+        );
+    }
 
-        let rust = "fn a() {\n    1;\n    2;\n}\n";
-        let ranges = folds(tree_sitter_rust::LANGUAGE.into(), rust);
-        assert!(ranges.contains(&FoldRange::new(0, 3)), "{ranges:?}");
+    #[test]
+    fn statement_ending_on_the_last_text_line_still_folds() {
+        assert_eq!(
+            fold_spans("sql", "SELECT 1\nFROM t\nWHERE a = 1"),
+            [(0, 3), (1, 3)]
+        );
+    }
+
+    #[test]
+    fn closing_bracket_line_stays_visible() {
+        assert_eq!(
+            fold_spans("json", "{\n  \"a\": 1,\n  \"b\": 2\n}"),
+            [(0, 3)]
+        );
+        assert_eq!(
+            fold_spans("rust", "fn main() {\n    let x = 1;\n}\n"),
+            [(0, 2)]
+        );
+    }
+
+    #[test]
+    fn code_after_the_node_on_its_last_line_stays_visible() {
+        // The statement ends with `;` on row 2, and `SELECT 3` follows it there.
+        assert_eq!(
+            fold_spans("sql", "SELECT 1\nFROM t\nWHERE a = 1; SELECT 3\n"),
+            [(0, 2)]
+        );
+    }
+
+    #[test]
+    fn separators_and_comments_after_the_node_do_not_count_as_code() {
+        assert_eq!(
+            fold_spans("sql", "SELECT id\nFROM users\nWHERE id = 1; -- done\n"),
+            [(0, 3), (1, 3)]
+        );
+    }
+
+    #[test]
+    fn two_line_node_folds_its_last_line() {
+        assert_eq!(fold_spans("sql", "SELECT id\nFROM users;\n"), [(0, 2)]);
+    }
+
+    #[test]
+    fn one_line_node_is_not_a_fold() {
+        assert!(fold_spans("sql", "SELECT 1;\n").is_empty());
     }
 }
