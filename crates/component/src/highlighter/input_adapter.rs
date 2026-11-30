@@ -293,11 +293,26 @@ fn extract_fold_ranges_in_rows(
 /// VS Code and Zed do) or more code follows the node on that row (`) t; SELECT 1`).
 fn fold_range_for_node(node: tree_sitter::Node, text: &Rope) -> Option<FoldRange> {
     let start = node.start_position().row;
-    let end = node.end_position().row;
+    let end = node.end_position();
+    // A node that takes its line break with it (a Rust line comment) ends at the start of
+    // the next row. Its text ends on the row before, with nothing after it.
+    let (end, end_byte) = if end.column == 0 && end.row > start {
+        (end.row - 1, None)
+    } else {
+        (end.row, Some(node.end_byte()))
+    };
+    if end == start {
+        return None;
+    }
     let start_line = text.get_line(start, LineType::LF)?.to_string();
     let end_line = text.get_line(end, LineType::LF)?.to_string();
-    let line_start = text.line_to_byte_idx(end, LineType::LF);
-    let rest = end_line.get(node.end_byte().checked_sub(line_start)?..)?;
+    let rest = match end_byte {
+        Some(end_byte) => {
+            let line_start = text.line_to_byte_idx(end, LineType::LF);
+            end_line.get(end_byte.checked_sub(line_start)?..)?
+        }
+        None => "",
+    };
     if closes_opened_bracket(&start_line, &end_line) || has_code_after(rest) {
         (end - start >= 2).then(|| FoldRange::new(start, end))
     } else {
@@ -393,6 +408,15 @@ mod tests {
     #[test]
     fn two_line_node_folds_its_last_line() {
         assert_eq!(fold_spans("sql", "SELECT id\nFROM users;\n"), [(0, 2)]);
+    }
+
+    #[test]
+    fn node_that_ends_with_its_line_break_folds_only_its_own_rows() {
+        // Each Rust line comment is a node that runs to the start of the next row.
+        assert_eq!(
+            fold_spans("rust", "//! a\n//! b\n\nfn f() {\n    1;\n}\n"),
+            [(3, 5)]
+        );
     }
 
     #[test]
