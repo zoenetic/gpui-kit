@@ -178,6 +178,44 @@ impl UndoManager {
         }
     }
 
+    /// How many undo entries there are, for [`Self::join_from`]. `None` while
+    /// a bracket is open, as its changes aren't an entry yet, or when there
+    /// is no entry to join to.
+    pub(super) fn join_point(&self) -> Option<usize> {
+        (self.transaction_depth == 0 && !self.ignoring)
+            .then_some(self.undo_transactions.len())
+            .filter(|entries| *entries > 0)
+    }
+
+    /// Fold every entry recorded since `join_point` into the one before it,
+    /// so they undo and redo with it as one step. The joined entry keeps the
+    /// cursors it was entered with, and ends where the last one ended.
+    /// Whether there was anything to join.
+    pub(super) fn join_from(&mut self, join_point: usize) -> bool {
+        if join_point == 0 || self.undo_transactions.len() <= join_point {
+            return false;
+        }
+        let joined = self.undo_transactions.split_off(join_point);
+        let Some(first) = self.undo_transactions.last_mut() else {
+            return false;
+        };
+        for entry in joined {
+            first.last_batch_len = entry.last_batch_len;
+            first.recorded_changes += entry.recorded_changes;
+            first.changes.extend(entry.changes);
+            if entry.selections_after.is_some() {
+                first.selections_after = entry.selections_after;
+            }
+            if entry.auto_closed_pairs_after.is_some() {
+                first.auto_closed_pairs_after = entry.auto_closed_pairs_after;
+            }
+        }
+        // What's typed next starts its own entry: it can't be adjacent to
+        // every change joined here.
+        self.coalescing_boundary = true;
+        true
+    }
+
     /// Push one logical edit, which is one or more changes in application
     /// order, onto the undo stack.
     fn push_batch(&mut self, changes: Vec<Change>, intent: EditIntent) {

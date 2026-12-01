@@ -1414,6 +1414,28 @@ impl<M: InputModeKind> InputBaseState<M> {
         result
     }
 
+    /// Run `edits` so that every change they make joins the last undo step,
+    /// instead of becoming steps of their own: one Undo then takes back
+    /// that step and these changes together, and puts the cursors back as
+    /// they were before it. Redo leaves the cursors as `edits` left them.
+    ///
+    /// Use it for changes that follow from an edit already made, such as
+    /// repeating what was just typed at other places. With nothing to undo
+    /// yet, or inside [`Self::transact`], it is [`Self::transact`].
+    pub fn transact_joined<R>(&mut self, edits: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(join_point) = self.undo_manager.join_point() else {
+            return self.transact(edits);
+        };
+        let result = self.transact(edits);
+        // With no change made, the step before keeps its cursors too.
+        if self.undo_manager.join_from(join_point) {
+            let cursors: Vec<_> = self.selections.iter().copied().collect();
+            self.undo_manager
+                .record_selections(cursors.clone(), cursors);
+        }
+        result
+    }
+
     /// Replace text at the current cursor position.
     ///
     /// And the cursor will be moved to the end of replaced text.
@@ -7494,6 +7516,72 @@ mod tests {
                 .update(cx, |state, cx| state.redo(&Redo, window, cx))
         });
         assert_eq!(value(&mut cx), "1 one\ntwo\n3 three");
+    }
+
+    #[gpui::test]
+    fn test_transact_joined_undoes_with_the_step_before(cx: &mut TestAppContext) {
+        use crate::input::Position;
+
+        let view = InputView::build_textarea(cx, |state| state.default_value("a = a + a"));
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let value = |cx: &mut VisualTestContext| view.input.read_with(cx, |state, _| state.value());
+        let cursor =
+            |cx: &mut VisualTestContext| view.input.read_with(cx, |state, _| state.cursor());
+
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                // An edit, then what follows from it at two other places,
+                // the cursor put back where the edit left it.
+                state.set_cursor_position(Position::new(0, 1), window, cx);
+                state.insert("b", window, cx);
+                state.transact_joined(|state| {
+                    state.set_cursor_position(Position::new(0, 10), window, cx);
+                    state.insert("b", window, cx);
+                    state.set_cursor_position(Position::new(0, 6), window, cx);
+                    state.insert("b", window, cx);
+                    state.set_cursor_position(Position::new(0, 2), window, cx);
+                });
+            })
+        });
+        assert_eq!(value(&mut cx), "ab = ab + ab");
+
+        cx.update(|window, cx| {
+            view.input
+                .update(cx, |state, cx| state.undo(&Undo, window, cx))
+        });
+        assert_eq!(value(&mut cx), "a = a + a", "one undo takes all three");
+        assert_eq!(cursor(&mut cx), 1, "the cursor is back before the edit");
+
+        cx.update(|window, cx| {
+            view.input
+                .update(cx, |state, cx| state.redo(&Redo, window, cx))
+        });
+        assert_eq!(value(&mut cx), "ab = ab + ab");
+        assert_eq!(cursor(&mut cx), 2, "and where the joined edits left it");
+    }
+
+    #[gpui::test]
+    fn test_transact_joined_with_nothing_before_is_a_step_of_its_own(cx: &mut TestAppContext) {
+        let view = InputView::build_textarea(cx, |state| state.default_value("one"));
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.transact_joined(|state| state.insert("1 ", window, cx));
+                assert_eq!(state.value(), "1 one");
+                // No change made: the step before stays as it was, and
+                // Redo ends where it ended.
+                let cursor = state.cursor();
+                state.transact_joined(|state| {
+                    state.set_cursor_position(crate::input::Position::new(0, 0), window, cx)
+                });
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "one");
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "1 one");
+                assert_eq!(state.cursor(), cursor);
+            })
+        });
     }
 
     #[gpui::test]
