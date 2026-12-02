@@ -475,6 +475,10 @@ pub struct InputBaseState<M: InputModeKind> {
     /// The start offset of a pressed token, with the document revision and
     /// pointer position at the press.
     pub(super) pressed_token: Option<(usize, u64, Point<Pixels>)>,
+    /// What the last Enter inserted (the line break and its automatic
+    /// indent), with the cursor and document revision just after it, so a
+    /// Backspace that follows straight away takes all of it back at once.
+    pub(super) last_enter: Option<(Range<usize>, usize, u64)>,
     pub(super) search_session: super::SearchSession,
     /// Advances every time search is explicitly invoked. See
     /// [`InputBaseState::search_activation_revision`].
@@ -1052,6 +1056,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             pending_token_hover_exits: Vec::new(),
             token_layout_cache: None,
             pressed_token: None,
+            last_enter: None,
             selections: Selections::default(),
             selected_word_range: None,
             ime_marked_range: None,
@@ -2446,6 +2451,22 @@ impl<M: InputModeKind> InputBaseState<M> {
         None
     }
 
+    fn remember_enter(&mut self, range: Range<usize>) {
+        self.last_enter = Some((range, self.cursor(), self.document_revision));
+    }
+
+    /// The text the last Enter inserted, while nothing has been edited since
+    /// and the lone cursor still sits where Enter left it: at the end of the
+    /// indent, or inside a split bracket pair.
+    fn enter_to_take_back(&mut self) -> Option<Range<usize>> {
+        let (range, cursor, revision) = self.last_enter.take()?;
+        (revision == self.document_revision
+            && self.selections.is_single()
+            && self.active_selection().is_empty()
+            && self.cursor() == cursor)
+            .then_some(range)
+    }
+
     pub(super) fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         // Nothing to delete at the start of the text. Propagate so an ancestor
         // (e.g. a command palette navigating back a level) can act on it.
@@ -2454,6 +2475,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         // propagates.
         if self.selections.is_single() && self.active_selection().is_empty() && self.cursor() == 0 {
             cx.propagate();
+            return;
+        }
+
+        // Straight after Enter, Backspace takes back the line break together
+        // with the indent Enter added, instead of one indent character.
+        if let Some(range) = self.enter_to_take_back() {
+            let utf16 = self.range_to_utf16(&range);
+            self.replace_text_in_range_silent(Some(utf16), "", window, cx);
             return;
         }
 
@@ -2698,6 +2727,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                                 let cursors = self.selections.iter().copied().collect::<Vec<_>>();
                                 self.undo_manager
                                     .record_selections(cursors.clone(), cursors);
+                                self.remember_enter(off..off + new_line_text.len());
                                 self.pause_blink_cursor(cx);
                                 split = true;
                             }
@@ -2715,6 +2745,10 @@ impl<M: InputModeKind> InputBaseState<M> {
                     // Add newline and indent
                     let new_line_text = format!("\n{}", indent);
                     self.replace_text_in_range_silent(None, &new_line_text, window, cx);
+                    if !indent.is_empty() {
+                        let end = self.cursor();
+                        self.remember_enter(end - new_line_text.len()..end);
+                    }
                     self.pause_blink_cursor(cx);
                 }
             }
@@ -13154,6 +13188,94 @@ mod tests {
             });
         });
         assert_cursors(&mut cx, &view.input, "{\n  x|\n}");
+    }
+
+    #[gpui::test]
+    fn test_backspace_after_enter_takes_back_the_indent(cx: &mut TestAppContext) {
+        // (before Enter, after Enter and Backspace, extra keys between them)
+        let cases = [
+            // The line break and its indent go together.
+            ("fn main() {|", "fn main() {|", ""),
+            ("{\n    a();|\n}", "{\n    a();|\n}", ""),
+            // A split pair joins again.
+            ("{|}", "{|}", ""),
+            // Typing in between: Backspace deletes what was typed.
+            ("fn main() {|", "fn main() {\n  |", "x"),
+        ];
+        for (text, expected, typed) in cases {
+            let view = InputView::<EditorMode>::new(cx);
+            let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+            setup_cursors(&mut cx, &view.input, text);
+            cx.update(|window, cx| {
+                view.input.update(cx, |state, cx| {
+                    state.enter(
+                        &Enter {
+                            secondary: false,
+                            shift: false,
+                        },
+                        window,
+                        cx,
+                    );
+                    if !typed.is_empty() {
+                        state.replace_text_in_range(None, typed, window, cx);
+                    }
+                    state.backspace(&Backspace, window, cx);
+                });
+            });
+            let (text, cursor) = view
+                .input
+                .read_with(&cx, |state, _| (state.text.to_string(), state.cursor()));
+            assert_eq!(text, expected.replace('|', ""));
+            assert_eq!(cursor, expected.find('|').unwrap());
+        }
+    }
+
+    #[gpui::test]
+    fn test_backspace_after_moving_back_to_an_enter_deletes_one_character(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_cursors(&mut cx, &view.input, "fn main() {|");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.enter(
+                    &Enter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    window,
+                    cx,
+                );
+                state.set_cursor_to(state.cursor() - 1);
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        let (text, cursor) = view
+            .input
+            .read_with(&cx, |state, _| (state.text.to_string(), state.cursor()));
+        assert_eq!(text, "fn main() {\n ");
+        assert_eq!(cursor, "fn main() {\n".len());
+    }
+
+    #[gpui::test]
+    fn test_undo_after_backspace_restores_the_enter(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_cursors(&mut cx, &view.input, "fn main() {|");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.enter(
+                    &Enter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    window,
+                    cx,
+                );
+                state.backspace(&Backspace, window, cx);
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &view.input, "fn main() {\n  |");
     }
 
     #[gpui::test]
