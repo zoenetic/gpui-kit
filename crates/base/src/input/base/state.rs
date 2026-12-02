@@ -2662,6 +2662,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         if insert_newline {
             if !self.selections.is_single() {
                 // Insert a newline (with per-line indent) at every cursor.
+                // Backspace takes back only a single cursor's Enter.
+                self.last_enter = None;
                 self.selections.merge_overlapping();
                 let selections: Vec<CursorSelection> = self.selections.iter().copied().collect();
                 let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(selections.len());
@@ -13255,6 +13257,27 @@ mod tests {
             .read_with(&cx, |state, _| (state.text.to_string(), state.cursor()));
         assert_eq!(text, "fn main() {\n \n");
         assert_eq!(cursor, "fn main() {\n".len());
+    }
+
+    #[gpui::test]
+    fn test_backspace_after_multi_cursor_enter_deletes_one_character(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_cursors(&mut cx, &view.input, "a {|\nb {|");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.enter(
+                    &Enter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    window,
+                    cx,
+                );
+                state.backspace(&Backspace, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &view.input, "a {\n |\nb {\n |");
     }
 
     #[gpui::test]
