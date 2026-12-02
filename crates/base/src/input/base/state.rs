@@ -13225,7 +13225,8 @@ mod tests {
             let (text, cursor) = view
                 .input
                 .read_with(&cx, |state, _| (state.text.to_string(), state.cursor()));
-            assert_eq!(text, expected.replace('|', ""));
+            // The cursor specs end every text with a line break.
+            assert_eq!(text, expected.replace('|', "") + "\n");
             assert_eq!(cursor, expected.find('|').unwrap());
         }
     }
@@ -13252,7 +13253,7 @@ mod tests {
         let (text, cursor) = view
             .input
             .read_with(&cx, |state, _| (state.text.to_string(), state.cursor()));
-        assert_eq!(text, "fn main() {\n ");
+        assert_eq!(text, "fn main() {\n \n");
         assert_eq!(cursor, "fn main() {\n".len());
     }
 
