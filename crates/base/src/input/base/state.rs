@@ -5969,6 +5969,25 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn syntax_styles_are_safe_without_a_highlighter(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (state, cx) = cx.add_window_view(|window, cx| {
+            crate::input::EditorState::new(window, cx).default_value("fn a() {}\n中")
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        state.read_with(cx, |state, _| {
+            assert!(state.syntax_styles(&(0..100)).is_empty());
+            // Inside a character and past the end: still safe.
+            assert!(state.syntax_styles(&(11..200)).is_empty());
+            assert!(
+                state
+                    .gutter_column_extent(GutterColumn::LineNumbers)
+                    .is_some()
+            );
+        });
+    }
+
+    #[gpui::test]
     fn test_set_value_waits_for_the_first_layout(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let (state, cx) = cx.add_window_view(|window, cx| {
@@ -14767,6 +14786,35 @@ impl InputBaseState<crate::input::EditorMode> {
         self.display_map.fold_candidates()
     }
 
+    /// The syntax styles of `range`, a byte range of the text, as the editor
+    /// colours it: the highlighter's, with semantic tokens over them. For
+    /// drawing a few lines of the code elsewhere, such as a line pinned over
+    /// the code it starts. Empty without a highlighter.
+    pub fn syntax_styles(
+        &self,
+        range: &std::ops::Range<usize>,
+    ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+        // Snapped to the text and its characters, so any range is safe.
+        let end = self
+            .text
+            .clip_offset(range.end.min(self.text.len()), Bias::Right);
+        let start = self.text.clip_offset(range.start.min(end), Bias::Left);
+        let range = start..end;
+        let Some(highlighter) = self.mode.highlighter() else {
+            return Vec::new();
+        };
+        let highlighter = highlighter.borrow();
+        let Some(highlighter) = highlighter.as_ref() else {
+            return Vec::new();
+        };
+        let resolver = self.editor_style.highlight_styles.as_ref();
+        let syntax = highlighter.styles(&range, resolver);
+        let semantic = self
+            .extras
+            .semantic_token_styles(&self.text, &range, resolver);
+        super::element::combine_highlights(syntax, semantic)
+    }
+
     /// Unfold any folded ranges that hide the given position.
     ///
     /// Use this to reveal a position before acting on it (e.g. before
@@ -14816,6 +14864,18 @@ impl InputBaseState<crate::input::EditorMode> {
     /// gutter settings or typography before using it to align a static view.
     pub fn text_origin_offset(&self) -> Option<Pixels> {
         self.last_layout.as_ref().map(|layout| layout.text_origin_x)
+    }
+
+    /// Where `column` of the gutter was last laid out: its left edge, from the
+    /// left edge of [`Self::input_bounds`], and its width. For lining up what
+    /// is drawn over the editor with its gutter. `None` before the first layout.
+    pub fn gutter_column_extent(&self, column: GutterColumn) -> Option<(Pixels, Pixels)> {
+        let layout = self.last_layout.as_ref()?;
+        Some(super::element::gutter_column(
+            layout,
+            self.mode.is_folding(),
+            column,
+        ))
     }
 
     /// Set enable/disable line number.
