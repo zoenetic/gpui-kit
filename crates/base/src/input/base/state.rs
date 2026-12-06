@@ -5969,6 +5969,25 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn syntax_styles_are_safe_without_a_highlighter(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (state, cx) = cx.add_window_view(|window, cx| {
+            crate::input::EditorState::new(window, cx).default_value("fn a() {}\n中")
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        state.read_with(cx, |state, _| {
+            assert!(state.syntax_styles(&(0..100)).is_empty());
+            // Inside a character and past the end: still safe.
+            assert!(state.syntax_styles(&(11..200)).is_empty());
+            assert!(
+                state
+                    .gutter_column_extent(GutterColumn::LineNumbers)
+                    .is_some()
+            );
+        });
+    }
+
+    #[gpui::test]
     fn test_set_value_waits_for_the_first_layout(cx: &mut TestAppContext) {
         cx.update(crate::init);
         let (state, cx) = cx.add_window_view(|window, cx| {
@@ -14775,7 +14794,12 @@ impl InputBaseState<crate::input::EditorMode> {
         &self,
         range: &std::ops::Range<usize>,
     ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
-        let range = range.start.min(self.text.len())..range.end.min(self.text.len());
+        // Snapped to the text and its characters, so any range is safe.
+        let end = self
+            .text
+            .clip_offset(range.end.min(self.text.len()), Bias::Right);
+        let start = self.text.clip_offset(range.start.min(end), Bias::Left);
+        let range = start..end;
         let Some(highlighter) = self.mode.highlighter() else {
             return Vec::new();
         };
