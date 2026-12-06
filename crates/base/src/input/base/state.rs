@@ -14767,6 +14767,30 @@ impl InputBaseState<crate::input::EditorMode> {
         self.display_map.fold_candidates()
     }
 
+    /// The syntax styles of `range`, a byte range of the text, as the editor
+    /// colours it: the highlighter's, with semantic tokens over them. For
+    /// drawing a few lines of the code elsewhere, such as a line pinned over
+    /// the code it starts. Empty without a highlighter.
+    pub fn syntax_styles(
+        &self,
+        range: &std::ops::Range<usize>,
+    ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+        let range = range.start.min(self.text.len())..range.end.min(self.text.len());
+        let Some(highlighter) = self.mode.highlighter() else {
+            return Vec::new();
+        };
+        let highlighter = highlighter.borrow();
+        let Some(highlighter) = highlighter.as_ref() else {
+            return Vec::new();
+        };
+        let resolver = self.editor_style.highlight_styles.as_ref();
+        let syntax = highlighter.styles(&range, resolver);
+        let semantic = self
+            .extras
+            .semantic_token_styles(&self.text, &range, resolver);
+        super::element::combine_highlights(syntax, semantic)
+    }
+
     /// Unfold any folded ranges that hide the given position.
     ///
     /// Use this to reveal a position before acting on it (e.g. before
@@ -14816,6 +14840,18 @@ impl InputBaseState<crate::input::EditorMode> {
     /// gutter settings or typography before using it to align a static view.
     pub fn text_origin_offset(&self) -> Option<Pixels> {
         self.last_layout.as_ref().map(|layout| layout.text_origin_x)
+    }
+
+    /// Where `column` of the gutter was last laid out: its left edge, from the
+    /// left edge of [`Self::input_bounds`], and its width. For lining up what
+    /// is drawn over the editor with its gutter. `None` before the first layout.
+    pub fn gutter_column_extent(&self, column: GutterColumn) -> Option<(Pixels, Pixels)> {
+        let layout = self.last_layout.as_ref()?;
+        Some(super::element::gutter_column(
+            layout,
+            self.mode.is_folding(),
+            column,
+        ))
     }
 
     /// Set enable/disable line number.
