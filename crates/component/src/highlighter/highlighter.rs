@@ -5,10 +5,11 @@ use crate::highlighter::LanguageRegistry;
 use anyhow::{Context, Result, anyhow};
 use gpui::{HighlightStyle, SharedString};
 use gpui_base::input::RopeExt as _;
+use instant::Instant;
 use ropey::{ChunkCursor, Rope};
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{
     collections::{BTreeSet, HashMap},
     ops::{ControlFlow, Range},
@@ -968,7 +969,7 @@ impl SyntaxHighlighter {
 
             if language_name.is_none() {
                 language_name = query_match
-                    .captures
+                    .captures()
                     .iter()
                     .find(|cap| Some(cap.index) == data.language_capture_index)
                     .and_then(|capture| {
@@ -992,7 +993,7 @@ impl SyntaxHighlighter {
             };
 
             let mut ranges = query_match
-                .captures
+                .captures()
                 .iter()
                 .filter(|cap| Some(cap.index) == data.content_capture_index)
                 .map(|capture| capture.node.range())
@@ -1301,7 +1302,7 @@ impl SyntaxHighlighter {
                     .iter()
                     .any(|prop| prop.key.as_ref() == "highlight.allow-overlap");
 
-                for cap in m.captures {
+                for cap in m.captures() {
                     let node_range = cap.node.start_byte()..cap.node.end_byte();
 
                     if !allow_overlapping_captures && node_range.start < last_end {
@@ -1327,7 +1328,7 @@ impl SyntaxHighlighter {
         let mut matches = query_cursor.matches(query, root_node, TextProvider(source));
 
         while let Some(query_match) = matches.next() {
-            for cap in query_match.captures {
+            for cap in query_match.captures() {
                 let node = cap.node;
 
                 let Some(highlight_name) = query.capture_names().get(cap.index as usize) else {
@@ -1789,6 +1790,135 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A C-shaped sample highlights through "cpp": the C++ grammar is a
+    /// superset of the C grammar's node types, but tree-sitter-cpp's own
+    /// query covers only the C++-specific nodes, so the C query must be
+    /// chained under it for comments, strings, numbers and primitive
+    /// types to capture. The C++-specific rules keep winning where the
+    /// two queries overlap: a template function's name stays a function,
+    /// not the variable the C query's identifier rule would make it.
+    /// Swift, C#, Protocol Buffers and CMake were registered with empty
+    /// highlights, so their comments and strings stayed plain.
+    #[test]
+    #[cfg(feature = "tree-sitter-languages")]
+    fn test_shipped_queries_highlight_swift_csharp_proto_and_cmake() {
+        let samples = [
+            #[cfg(not(target_family = "wasm"))]
+            (
+                "swift",
+                "// a comment\nlet s = \"hi\"\n",
+                "// a comment",
+                "hi",
+            ),
+            #[cfg(not(target_family = "wasm"))]
+            (
+                "csharp",
+                "// a comment\nvar s = \"hi\";\n",
+                "// a comment",
+                "hi",
+            ),
+            (
+                "proto",
+                "// a comment\nimport \"other.proto\";\n",
+                "// a comment",
+                "other.proto",
+            ),
+            #[cfg(not(target_family = "wasm"))]
+            (
+                "cmake",
+                // Not on the first line: the grammar's shebang rule there depends on a
+                // Neovim-only predicate.
+                "set(NAME \"hi\")\n# a comment\n",
+                "# a comment",
+                "hi",
+            ),
+        ];
+        for (language, code, comment, string) in samples {
+            let rope = Rope::from_str(code);
+            let mut highlighter = SyntaxHighlighter::new(language);
+            highlighter.update(None, &rope, None);
+            let highlights = highlighter.match_styles(0..code.len());
+            assert!(
+                has_highlight_covering(&highlights, code, comment, "comment"),
+                "{language}: the comment should be highlighted"
+            );
+            assert!(
+                has_highlight_covering(&highlights, code, string, "string"),
+                "{language}: the string's text should be highlighted"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tree-sitter-languages")]
+    fn test_cpp_highlights_c_shaped_constructs() {
+        let cpp = "template <typename T> T identity(T x) { return x; }\nchar *s = \"hi\";\n/* a comment */ int n = 7;\n";
+
+        let rope = Rope::from_str(cpp);
+        let mut highlighter = SyntaxHighlighter::new("cpp");
+        highlighter.update(None, &rope, None);
+
+        let highlights = highlighter.match_styles(0..cpp.len());
+        assert!(
+            has_highlight_covering(&highlights, cpp, "/* a comment */", "comment"),
+            "C-style comments should be highlighted through the C++ grammar"
+        );
+        assert!(
+            has_highlight_covering(&highlights, cpp, "\"hi\"", "string"),
+            "C-style string literals should be highlighted through the C++ grammar"
+        );
+        assert!(
+            has_highlight_covering(&highlights, cpp, "7", "number"),
+            "C-style numbers should be highlighted through the C++ grammar"
+        );
+        assert!(
+            has_highlight_covering(&highlights, cpp, "identity", "function"),
+            "the C++ query's template-function rule should keep capturing"
+        );
+
+        // Through a theme, the sample is styled per token instead of as
+        // one unstyled range, and the chain does not disturb the
+        // C++-specific captures: the template function's name keeps the
+        // function colour where the C query's identifier rule captures
+        // the same node as a variable (Default Light colours the two
+        // differently), and a C++-only keyword keeps its colour.
+        let theme = HighlightTheme::default_light();
+        let styles = highlighter.styles(&(0..cpp.len()), theme.as_ref());
+        let color_of = |text: &str| {
+            let start = cpp.find(text).unwrap();
+            styles
+                .iter()
+                .find(|(range, _)| range.start <= start && range.end >= start + text.len())
+                .and_then(|(_, style)| style.color)
+        };
+        let theme_color = |name: &str| theme.style(name).and_then(|style| style.color);
+        assert_eq!(
+            color_of("/* a comment */"),
+            theme_color("comment"),
+            "the comment is styled with the theme's comment colour"
+        );
+        assert_eq!(
+            color_of("\"hi\""),
+            theme_color("string"),
+            "the string literal is styled with the theme's string colour"
+        );
+        assert_eq!(
+            color_of("7"),
+            theme_color("number"),
+            "the number is styled with the theme's number colour"
+        );
+        assert_eq!(
+            color_of("identity"),
+            theme_color("function"),
+            "the template function's name keeps the function colour, not the variable colour the C query's identifier rule would give it"
+        );
+        assert_eq!(
+            color_of("typename"),
+            theme_color("keyword"),
+            "the C++-only keyword keeps its colour through the chain"
+        );
     }
 
     #[test]

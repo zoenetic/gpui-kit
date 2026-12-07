@@ -1,6 +1,6 @@
 [package]
 name = "gpui-kit"
-version = "0.11.0"
+version = "0.12.0"
 description = "GPUI Kit: one dependency for building desktop applications with GPUI, GPUI Base, GPUI Component and default assets."
 keywords = ["desktop", "gpui", "shadcn", "ui", "uikit"]
 categories = ["gui"]
@@ -116,6 +116,10 @@ gpui = { workspace = true, features = ["test-support"] }
 gpui-fast = { workspace = true, features = ["test-support"] }
 jiff = "1.0"
 lsp-types.workspace = true
+
+[[example]]
+name = "data_table_workflows"
+required-features = ["component", "assets"]
 
 [[test]]
 name = "ui"
