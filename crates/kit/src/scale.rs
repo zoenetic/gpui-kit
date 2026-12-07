@@ -269,6 +269,12 @@ impl Platform for ScaledPlatform {
     fn button_layout(&self) -> Option<WindowButtonLayout> {
         self.0.button_layout()
     }
+    fn text_scale_factor(&self) -> f32 {
+        self.0.text_scale_factor()
+    }
+    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
+        self.0.on_text_scale_factor_change(callback)
+    }
     fn open_url(&self, url: &str) {
         self.0.open_url(url)
     }
