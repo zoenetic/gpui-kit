@@ -420,3 +420,32 @@ fn wrapped_rows_line_up_with_the_text_not_a_hint_before_it(cx: &mut TestAppConte
         "second row",
     );
 }
+
+#[gpui_kit::test]
+fn an_inlay_the_application_places_draws_beside_the_hints(cx: &mut TestAppContext) {
+    use gpui_kit::base::input::Inlay;
+
+    let (hinted, _) = shifts(cx);
+    let fixture = Fixture::new(cx, TEXT, hints(), false);
+    // One at the type hint's offset, and one at the end of the line.
+    let _inlays = fixture.state.update(cx, |state, cx| {
+        state.create_inlay_collection(
+            vec![
+                Inlay::new(TYPE_HINT, "mut "),
+                Inlay::new(TEXT.len(), " // sum"),
+            ],
+            cx,
+        )
+    });
+    fixture.settle(cx);
+    let placed = fixture.caret_xs(cx);
+
+    // The caret at an inlay is drawn before it, and the text after it moves over.
+    let width = placed[TYPE_HINT + 1] - hinted[TYPE_HINT + 1];
+    assert!(width > px(0.));
+    for (offset, (placed, hinted)) in placed.iter().zip(&hinted).enumerate() {
+        let expected = if offset <= TYPE_HINT { px(0.) } else { width };
+        assert_close(*placed - *hinted, expected, &format!("offset {offset}"));
+    }
+    assert_eq!(fixture.value(cx), TEXT);
+}
