@@ -245,9 +245,12 @@ impl Platform for ScaledPlatform {
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         self.0.window_stack()
     }
+    // GPUI Fast has no screen capture on its platform.
+    #[cfg(not(feature = "gpui-fast"))]
     fn is_screen_capture_supported(&self) -> bool {
         self.0.is_screen_capture_supported()
     }
+    #[cfg(not(feature = "gpui-fast"))]
     fn screen_capture_sources(
         &self,
     ) -> oneshot::Receiver<anyhow::Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
@@ -749,6 +752,12 @@ impl PlatformWindow for ScaledWindow {
     }
     fn set_document_path(&self, path: Option<&Path>) {
         self.0.set_document_path(path)
+    }
+    fn can_preview_files(&self) -> bool {
+        self.0.can_preview_files()
+    }
+    fn preview_file(&self, path: &Path, dismiss_keystrokes: Vec<KeybindingKeystroke>) {
+        self.0.preview_file(path, dismiss_keystrokes)
     }
     fn toggle_simple_fullscreen(&self) {
         self.0.toggle_simple_fullscreen()
