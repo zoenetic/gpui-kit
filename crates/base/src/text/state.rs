@@ -24,10 +24,11 @@ use crate::{
     input::{self, SelectAll, a11y_text::A11yTextRuns},
     text::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, LinkFn, MarkdownExtensions,
-        RangeHighlight, RangeHighlightError, RenderedText, TableActionsFn, TaskToggleHandlerFn,
-        TextViewStyle,
+        RangeHighlight, RangeHighlightError, RenderedText, SourceHit, TableActionsFn,
+        TaskToggleHandlerFn, TextViewStyle,
         document::ParsedDocument,
-        format,
+        editor_host::CaretAffinity,
+        format, hit_test,
         node::{self, NodeContext},
         range_highlight::{
             LeafRemap, PendingReveal, RangeHighlightFrame, RenderedIndex, RevealRequest,
@@ -119,6 +120,8 @@ pub struct TextViewState {
     bounds: Bounds<Pixels>,
 
     pub(super) selectable: bool,
+    /// Whether each paint records what hit testing reads.
+    pub(super) hit_testable: bool,
     /// The cursor set on the [`super::TextView`] itself; when set, it replaces
     /// the I-beam over selectable text except mid-drag.
     pub(super) hover_cursor: Option<CursorStyle>,
@@ -136,6 +139,12 @@ pub struct TextViewState {
     pub(super) table_actions: Option<std::sync::Arc<TableActionsFn>>,
     pub(super) image_source: Option<std::sync::Arc<super::text_view::ImageSourceFn>>,
     pub(super) link_click_handler: Option<std::sync::Arc<LinkClickHandlerFn>>,
+    // Only views with a selection handler build reports.
+    reports_selection: bool,
+    /// A selection settled or was cleared since the last paint.
+    pub(super) selection_report_pending: bool,
+    /// Whether the last report was a selection, so clearing it is reported.
+    reported_selection: bool,
     pub(super) link_hook: Option<std::sync::Arc<LinkFn>>,
     pub(super) link_tooltip: Option<std::sync::Arc<super::text_view::LinkTooltipFn>>,
     pub(super) hovered_link_tooltip: Option<(SharedString, gpui::AnyView)>,
@@ -238,6 +247,7 @@ impl TextViewState {
             select_all: false,
             a11y_text_runs: None,
             selectable: false,
+            hit_testable: false,
             hover_cursor: None,
             selection_format: SelectionFormat::default(),
             scrollable: false,
@@ -254,6 +264,9 @@ impl TextViewState {
             code_block_highlighter: None,
             table_actions: None,
             link_click_handler: None,
+            reports_selection: false,
+            selection_report_pending: false,
+            reported_selection: false,
             link_hook: None,
             link_tooltip: None,
             hovered_link_tooltip: None,
@@ -304,6 +317,28 @@ impl TextViewState {
     pub fn set_selectable(&mut self, selectable: bool, cx: &mut Context<Self>) {
         self.selectable = selectable;
         cx.notify();
+    }
+
+    /// Set whether the view keeps where it painted its text, which
+    /// [`Self::source_offset_for_point`] and [`Self::bounds_for_source_offset`]
+    /// read, default false.
+    ///
+    /// It keeps the text a selection is drawn over, so it is kept even when
+    /// the view is not [selectable](super::TextView::selectable), for an
+    /// application that draws a selection of its own. A view that is not
+    /// hit-testable keeps nothing for it.
+    pub fn hit_testable(mut self, hit_testable: bool) -> Self {
+        self.hit_testable = hit_testable;
+        self
+    }
+
+    /// Set whether the view keeps where it painted its text; see
+    /// [`Self::hit_testable`]. Takes effect from the next paint.
+    pub fn set_hit_testable(&mut self, hit_testable: bool, cx: &mut Context<Self>) {
+        if self.hit_testable != hit_testable {
+            self.hit_testable = hit_testable;
+            cx.notify();
+        }
     }
 
     /// Set the [`SelectionFormat`], default is [`SelectionFormat::Plain`].
@@ -793,6 +828,83 @@ impl TextViewState {
         self.reveal_range(range.start..range.start, cx).is_ok()
     }
 
+    /// The position in the Markdown source under `point`, a point in window
+    /// coordinates, as the view last painted.
+    ///
+    /// The hit is the caret position nearest the point, with the side of it
+    /// the point is on: past the end of a line it is the end of that line,
+    /// and between blocks it is in the nearest one. Over an object drawn
+    /// whole (an image, a custom inline node such as math, or a custom block
+    /// such as a diagram), it also gives the object's source, which a
+    /// selection takes as one unit. The offset indexes the source of
+    /// [`Self::rendered_text`].
+    ///
+    /// It reads where the last paint put the text and lays out nothing, so it
+    /// is `None` until the view has painted as [`Self::hit_testable`], after
+    /// the view leaves the window or was not painted, as a row of a
+    /// virtualized list that scrolled away, and until new content is painted.
+    /// It is also `None` for a point outside the part of the view that
+    /// showed, and for an HTML view, which records no source positions.
+    pub fn source_offset_for_point(&self, point: Point<Pixels>) -> Option<SourceHit> {
+        if !self.hit_testable || self.format != TextViewFormat::Markdown {
+            return None;
+        }
+        let text = self.rendered_text();
+        self.selection_adapter
+            .with_hit_test_frame(self.committed_revision, |frame, hit_test| {
+                hit_test::source_hit(frame, hit_test, text.index(), point)
+            })
+    }
+
+    /// Where a caret at `offset` of the Markdown source showed in the last
+    /// paint, in window coordinates: a zero-width box as tall as its row, or
+    /// as the object it is at the edge of.
+    ///
+    /// `affinity` chooses between the two places one offset can name: at a
+    /// soft wrap, the end of the upper row ([`CaretAffinity::Upstream`]) or
+    /// the start of the lower one ([`CaretAffinity::Downstream`]); in source
+    /// that renders nothing, such as emphasis delimiters, a link destination
+    /// or the blank line between blocks, after the text rendered before it
+    /// or before the text rendered after it. A [`SourceHit`]'s offset and
+    /// affinity place the caret where it was hit.
+    ///
+    /// `None` when `offset` is past the end of the source of
+    /// [`Self::rendered_text`] or not on a character boundary, when the text
+    /// at it was not painted, and in the cases
+    /// [`Self::source_offset_for_point`] lists.
+    pub fn bounds_for_source_offset(
+        &self,
+        offset: usize,
+        affinity: CaretAffinity,
+    ) -> Option<Bounds<Pixels>> {
+        if !self.hit_testable || self.format != TextViewFormat::Markdown {
+            return None;
+        }
+        let text = self.rendered_text();
+        self.selection_adapter
+            .with_hit_test_frame(self.committed_revision, |frame, hit_test| {
+                hit_test::caret_bounds(frame, hit_test, &text, offset, affinity)
+            })
+    }
+
+    /// The revision of the document the view shows.
+    pub(super) fn committed_revision(&self) -> usize {
+        self.committed_revision
+    }
+
+    /// Whether the text was replaced and the background parse of the new text
+    /// has not landed yet: the view still lays out the previous document (an
+    /// empty one for a new state), so its height is not final.
+    ///
+    /// Only large full replacements are parsed in the background; small ones
+    /// and appends are parsed at once and never count. It is set as soon as
+    /// [`Self::set_text`] returns, so a host can check it in the same frame.
+    /// A failed parse does not count either: the view then shows the error,
+    /// and its height is final.
+    pub fn is_parsing(&self) -> bool {
+        self.committed_revision < self.full_update_revision && self.parsed_error.is_none()
+    }
+
     /// Remove all range highlights.
     pub fn clear_range_highlights(&mut self, cx: &mut Context<Self>) {
         if self.range_highlights.take().is_some() {
@@ -931,6 +1043,10 @@ impl TextViewState {
     }
 
     pub(super) fn reset_selection(&mut self) {
+        // A programmatic reset clears any selection the handler saw.
+        if self.reported_selection {
+            self.mark_selection_for_report();
+        }
         self.preserve_inline_selection = false;
         self.multi_click_selection = None;
         self.selected_text_override = None;
@@ -968,6 +1084,8 @@ impl TextViewState {
         self.selected_text_override = None;
         self.select_all = true;
         self.is_selecting = false;
+        // Select-all settles at once.
+        self.mark_selection_for_report();
         self.auto_scroll.stop();
         self.selection_adapter.set_local_selection(true, cx);
         cx.notify();
@@ -995,6 +1113,8 @@ impl TextViewState {
         self.selected_text_override = Some(selected_text);
         self.select_all = false;
         self.is_selecting = false;
+        // Report the word or paragraph once it has painted.
+        self.mark_selection_for_report();
         self.auto_scroll.stop();
         self.selection_adapter.set_local_selection(true, cx);
         let click_count = match kind {
@@ -1102,6 +1222,65 @@ impl TextViewState {
 
     pub(crate) fn is_all_selected(&self) -> bool {
         self.select_all
+    }
+
+    // Attach or detach selection reporting with the handler.
+    pub(super) fn set_selection_reporting(&mut self, enabled: bool) {
+        let attached = enabled && !self.reports_selection;
+        self.reports_selection = enabled;
+        if attached {
+            // Report a selection made before the handler was attached.
+            self.mark_selection_for_report();
+        } else if !enabled {
+            self.selection_report_pending = false;
+            self.reported_selection = false;
+        }
+    }
+
+    // Queue a report for this view's next paint.
+    pub(super) fn mark_selection_for_report(&mut self) {
+        self.selection_report_pending = self.reports_selection;
+    }
+
+    /// The settled selection to report, once painting has resolved it
+    /// (a double or triple click is only turned into a range while its text
+    /// paints). `None` when there is nothing new to report, `Some(None)` when
+    /// a reported selection was cleared.
+    pub(super) fn take_selection_report(
+        &mut self,
+        cx: &App,
+    ) -> Option<Option<super::text_view::TextViewSelection>> {
+        if !std::mem::take(&mut self.selection_report_pending) {
+            return None;
+        }
+        let selection = if self.selectable && !self.is_selecting {
+            let copied = self.selection_adapter.selected_text(self, cx);
+            let text = copied.trim();
+            (!text.is_empty()).then(|| super::text_view::TextViewSelection {
+                text: text.to_owned(),
+                // A large replacement can still be parsing while the old
+                // document is visible. Its offsets belong to the old source.
+                source_range: if self.committed_revision >= self.full_update_revision {
+                    self.selected_source_range()
+                } else {
+                    None
+                },
+                position: if self.select_all {
+                    None
+                } else {
+                    self.selection_points(cx)
+                        .map(|(_, cursor)| cursor)
+                        .or_else(|| self.multi_click_selection().map(|click| click.pos))
+                },
+            })
+        } else {
+            None
+        };
+        if selection.is_none() && !self.reported_selection {
+            return None;
+        }
+        self.reported_selection = selection.is_some();
+        Some(selection)
     }
 
     pub(crate) fn multi_click_selection(&self) -> Option<TextViewMultiClickSelection> {
@@ -1247,6 +1426,7 @@ impl Render for TextViewState {
             foregrounds: Default::default(),
             reveal,
             body_font_size,
+            hit_testable: self.hit_testable,
         };
 
         let content = v_flex()
@@ -1801,6 +1981,40 @@ mod tests {
         }
 
         #[gpui::test]
+        fn large_update_compresses_stagger_instead_of_fading_as_one_chunk(cx: &mut TestAppContext) {
+            let stagger = Duration::from_secs(4);
+            let state = fading_state("hello", cx);
+            state.update(cx, |state, _| {
+                state.set_motion(
+                    TextViewMotion::default()
+                        .with_stream_fade(FADE)
+                        .with_stream_fade_stagger(stagger)
+                        .with_stream_fade_easing(Easing::Linear),
+                )
+            });
+            // 3 gaps * 4 s = 12 s span > 10 s fade, so the stagger compresses to 10 s / 3.
+            state.update(cx, |state, cx| state.push_str(" one two three four", cx));
+            cx.run_until_parked();
+
+            state.update(cx, |state, _| {
+                let frame = state
+                    .stream_fade
+                    .frame(Instant::now() + FADE - Duration::from_secs(1), false)
+                    .expect("words still fading");
+                let fades = frame.fades(TextLeafKey::block(0)).expect("paragraph fades");
+                let ranges: Vec<_> = fades.iter().map(|(range, _)| range.clone()).collect();
+                assert_eq!(ranges, vec![5..10, 10..14, 14..20, 20..24]);
+                assert!(
+                    fades[0].1 < fades[1].1 && fades[1].1 < fades[2].1 && fades[2].1 < fades[3].1,
+                    "{fades:?}"
+                );
+                // The last word starts within one fade, so the whole burst finishes within 2 * FADE.
+                let done = Instant::now() + FADE * 2 + Duration::from_secs(1);
+                assert!(state.stream_fade.frame(done, false).is_none());
+            });
+        }
+
+        #[gpui::test]
         fn a_new_paragraph_fades_as_a_whole(cx: &mut TestAppContext) {
             let state = fading_state("first", cx);
             state.update(cx, |state, cx| state.push_str("\n\nsecond", cx));
@@ -1933,6 +2147,7 @@ mod tests {
         });
 
         markdown_state.read_with(cx, |state, _| {
+            assert!(state.is_parsing());
             assert_eq!(state.text.as_str(), markdown.as_str());
             assert!(state.source().as_str().is_empty());
             assert!(state.parsed_content.document.blocks.is_empty());
@@ -1946,6 +2161,7 @@ mod tests {
         cx.run_until_parked();
 
         markdown_state.read_with(cx, |state, _| {
+            assert!(!state.is_parsing());
             assert_eq!(state.source().as_str(), markdown.as_str());
             assert!(!state.parsed_content.document.blocks.is_empty());
         });
@@ -1953,6 +2169,22 @@ mod tests {
             assert_eq!(state.source().as_str(), html.as_str());
             assert!(!state.parsed_content.document.blocks.is_empty());
         });
+    }
+
+    /// `is_parsing` is set only while a large replacement's background parse
+    /// is pending.
+    #[gpui::test]
+    fn is_parsing_covers_only_pending_large_replacements(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown("# small", cx)));
+        state.read_with(cx, |state, _| assert!(!state.is_parsing()));
+        state.update(cx, |state, cx| state.push_str("\n\nmore", cx));
+        state.read_with(cx, |state, _| assert!(!state.is_parsing()));
+        let large = "# x\n\n".repeat(MAX_SYNC_FULL_REPLACE_BYTES / 5 + 1);
+        state.update(cx, |state, cx| state.set_text(&large, cx));
+        state.read_with(cx, |state, _| assert!(state.is_parsing()));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| assert!(!state.is_parsing()));
     }
 
     #[gpui::test]

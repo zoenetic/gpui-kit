@@ -104,6 +104,35 @@ impl EditorLineNumberRenderer for () {
 /// exposes them.
 pub type EditorState = InputBaseState<EditorMode>;
 
+/// Moves the lines the application left unnumbered across `edits`: sorted, disjoint, and
+/// in the text's coordinates before any of them.
+fn adjust_unnumbered_lines(state: &mut EditorState, edits: &[(std::ops::Range<usize>, usize)]) {
+    if state.extras.unnumbered_starts.is_empty() {
+        return;
+    }
+    use crate::input::RopeExt as _;
+    let text = &state.text;
+    let extras = &mut state.extras;
+    // Last edit first, so an earlier one doesn't move a later one.
+    for (range, new_len) in edits.iter().rev() {
+        extras.unnumbered_starts.retain_mut(|start| {
+            // A line whose start, or the line break before it, was
+            // deleted joins the line before it.
+            if *start > range.start && *start <= range.end {
+                return false;
+            }
+            *start = super::decorations::adjust_following_point_for_edit(*start, range, *new_len);
+            true
+        });
+    }
+    extras.unnumbered_lines = extras
+        .unnumbered_starts
+        .iter()
+        .map(|&start| text.offset_to_point(start.min(text.len())).row)
+        .collect();
+    extras.unnumbered_lines.dedup();
+}
+
 impl InputModeKind for EditorMode {
     const MULTI_LINE: bool = true;
     const CODE_EDITOR: bool = true;
@@ -161,28 +190,24 @@ impl InputModeKind for EditorMode {
             .overview_ruler_decorations
             .adjust_for_edit(range, new_len);
         state.extras.inlays.adjust_for_edit(range, new_len);
-        if !state.extras.unnumbered_starts.is_empty() {
-            use crate::input::RopeExt as _;
-            let text = &state.text;
-            let extras = &mut state.extras;
-            extras.unnumbered_starts.retain_mut(|start| {
-                // A line whose start, or the line break before it, was
-                // deleted joins the line before it.
-                if *start > range.start && *start <= range.end {
-                    return false;
-                }
-                *start =
-                    super::decorations::adjust_following_point_for_edit(*start, range, new_len);
-                true
-            });
-            extras.unnumbered_lines = extras
-                .unnumbered_starts
-                .iter()
-                .map(|&start| text.offset_to_point(start.min(text.len())).row)
-                .collect();
-            extras.unnumbered_lines.dedup();
-        }
+        adjust_unnumbered_lines(state, &[(range.clone(), new_len)]);
         state.extras.lsp.inlay_hints.adjust(range, new_len);
+    }
+
+    fn adjust_annotations_batch(
+        state: &mut InputBaseState<Self>,
+        edits: &[(std::ops::Range<usize>, usize)],
+    ) {
+        state.extras.decorations.adjust_for_edits(edits);
+        state.extras.range_decorations.adjust_for_edits(edits);
+        state.extras.gutter_decorations.adjust_for_edits(edits);
+        state
+            .extras
+            .overview_ruler_decorations
+            .adjust_for_edits(edits);
+        state.extras.inlays.adjust_for_edits(edits);
+        adjust_unnumbered_lines(state, edits);
+        state.extras.lsp.inlay_hints.adjust_batch(edits);
     }
 
     fn refresh_language_features(
