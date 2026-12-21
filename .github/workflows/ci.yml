@@ -76,12 +76,11 @@ jobs:
         run: cargo machete
 
   lint:
-    if: github.repository == 'longbridge/gpui-kit'
     name: Lint
     needs: checks
     # Runs unless Checks found a documentation-only pull request; a failing
     # spell check does not hold back the build feedback.
-    if: ${{ !cancelled() && needs.checks.outputs.rust != 'false' }}
+    if: ${{ github.repository == 'longbridge/gpui-kit' && !cancelled() && needs.checks.outputs.rust != 'false' }}
     # macOS on main; Linux on pull requests, where macOS runners are the
     # scarcest. `main` still lints the macOS-only code after every merge.
     runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'macos-latest' }}
@@ -108,17 +107,16 @@ jobs:
       # leave it off.
       - name: Driver adds no dependencies when off
         run: |
-          if cargo tree -p gpui-kit -e normal --depth 1 --locked | grep -E ' (anyhow|image|objc2|objc2-app-kit|serde_json|smol) v'; then
+          if cargo tree -p gpui-kit -e normal --depth 1 --locked | grep -E ' (anyhow|image|objc2|objc2-app-kit|serde_json|smol|windows) v'; then
             exit 1
           fi
 
   no-default-features:
-    if: github.repository == 'longbridge/gpui-kit'
     name: No default features
     needs: checks
     # Runs unless Checks found a documentation-only pull request; a failing
     # spell check does not hold back the build feedback.
-    if: ${{ !cancelled() && needs.checks.outputs.rust != 'false' }}
+    if: ${{ github.repository == 'longbridge/gpui-kit' && !cancelled() && needs.checks.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -137,12 +135,11 @@ jobs:
         run: python3 script/check-ai rust
 
   test:
-    if: github.repository == 'longbridge/gpui-kit'
     name: Test
     needs: checks
     # Runs unless Checks found a documentation-only pull request; a failing
     # spell check does not hold back the build feedback.
-    if: ${{ !cancelled() && needs.checks.outputs.rust != 'false' }}
+    if: ${{ github.repository == 'longbridge/gpui-kit' && !cancelled() && needs.checks.outputs.rust != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -226,14 +223,21 @@ jobs:
             --features driver --locked \
             --config 'profile.dev.package.gpui-kit.debug-assertions=false'
           test ! -e "$socket"
+      # `driver-in-release` lifts that condition: the same build answers.
+      - name: Driver starts without debug assertions with driver-in-release
+        if: ${{ matrix.run_on == 'macos-latest' }}
+        run: |
+          printf 'windows\n' | GPUI_KIT_DRIVER=stdin cargo run -p gpui-kit --example driver_smoke \
+            --features driver-in-release --locked \
+            --config 'profile.dev.package.gpui-kit.debug-assertions=false' \
+            | grep -F '"ok":true'
 
   gpui-fast:
-    if: github.repository == 'longbridge/gpui-kit'
     name: GPUI Fast (${{ matrix.run_on }})
     needs: checks
     # Runs unless Checks found a documentation-only pull request; a failing
     # spell check does not hold back the build feedback.
-    if: ${{ !cancelled() && needs.checks.outputs.rust != 'false' }}
+    if: ${{ github.repository == 'longbridge/gpui-kit' && !cancelled() && needs.checks.outputs.rust != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -279,12 +283,11 @@ jobs:
   # `gpui-webview` defaults to gpui-pre, where the native view is attached to
   # the window directly; this keeps that build compiling on every platform.
   webview-gpui-pre:
-    if: github.repository == 'longbridge/gpui-kit'
     name: WebView on gpui-pre (${{ matrix.run_on }})
     needs: checks
     # Runs unless Checks found a documentation-only pull request; a failing
     # spell check does not hold back the build feedback.
-    if: ${{ !cancelled() && needs.checks.outputs.rust != 'false' }}
+    if: ${{ github.repository == 'longbridge/gpui-kit' && !cancelled() && needs.checks.outputs.rust != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -308,12 +311,11 @@ jobs:
         run: cargo clippy -p gpui-webview --all-targets --locked -- --deny warnings
 
   gpui-fast-web:
-    if: github.repository == 'longbridge/gpui-kit'
     name: GPUI Fast (WebAssembly)
     needs: checks
     # Runs unless Checks found a documentation-only pull request; a failing
     # spell check does not hold back the build feedback.
-    if: ${{ !cancelled() && needs.checks.outputs.rust != 'false' }}
+    if: ${{ github.repository == 'longbridge/gpui-kit' && !cancelled() && needs.checks.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -335,7 +337,7 @@ jobs:
     needs: checks
     # Runs unless Checks found a documentation-only pull request; a failing
     # spell check does not hold back the build feedback.
-    if: ${{ !cancelled() && needs.checks.outputs.rust != 'false' }}
+    if: ${{ github.repository == 'longbridge/gpui-kit' && !cancelled() && needs.checks.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -353,12 +355,11 @@ jobs:
           cargo check -p gpui-component --features tree-sitter-languages --target wasm32-unknown-unknown --locked
 
   gpui-shell-core:
-    if: github.repository == 'longbridge/gpui-kit'
     name: GPUI Shell Core
     needs: checks
     # Runs unless Checks found a documentation-only pull request; a failing
     # spell check does not hold back the build feedback.
-    if: ${{ !cancelled() && needs.checks.outputs.rust != 'false' }}
+    if: ${{ github.repository == 'longbridge/gpui-kit' && !cancelled() && needs.checks.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -389,12 +390,11 @@ jobs:
         run: cargo check -p gpui-shell --no-default-features --features gpui-pre,quickjs
 
   gpui-shell-components:
-    if: github.repository == 'longbridge/gpui-kit'
     name: GPUI Shell Components
     needs: checks
     # Runs unless Checks found a documentation-only pull request; a failing
     # spell check does not hold back the build feedback.
-    if: ${{ !cancelled() && needs.checks.outputs.rust != 'false' }}
+    if: ${{ github.repository == 'longbridge/gpui-kit' && !cancelled() && needs.checks.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -424,12 +424,11 @@ jobs:
         run: node examples/js_story/fixtures/verify-coverage.mjs
 
   gpui-shell-standard-runtime:
-    if: github.repository == 'longbridge/gpui-kit'
     name: GPUI Shell Standard Runtime (${{ matrix.target }})
     needs: checks
     # Runs unless Checks found a documentation-only pull request; a failing
     # spell check does not hold back the build feedback.
-    if: ${{ !cancelled() && needs.checks.outputs.rust != 'false' }}
+    if: ${{ github.repository == 'longbridge/gpui-kit' && !cancelled() && needs.checks.outputs.rust != 'false' }}
     strategy:
       fail-fast: false
       matrix:

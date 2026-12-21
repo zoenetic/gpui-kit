@@ -30,6 +30,7 @@ pub struct Editor {
     aria_label: Option<SharedString>,
     gutter_padding: Option<Pixels>,
     right_padding: Option<Pixels>,
+    accessibility_id: Option<SharedString>,
 
     /// An optional context menu builder to allow a custom context menu.
     ///
@@ -56,6 +57,7 @@ impl Editor {
             aria_label: None,
             gutter_padding: None,
             right_padding: None,
+            accessibility_id: None,
             context_menu_builder: None,
             paste_handler: None,
         }
@@ -129,6 +131,12 @@ impl Editor {
         self
     }
 
+    /// Sets the author-provided identifier exposed to accessibility clients (AXIdentifier on macOS, AutomationId on Windows, AT-SPI id on Linux).
+    pub fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.accessibility_id = Some(id.into());
+        self
+    }
+
     /// Replace the built-in context menu shown on right-click.
     ///
     /// The closure receives an empty menu and returns the one to show, so it
@@ -199,6 +207,7 @@ impl RenderOnce for Editor {
             .right_padding(self.right_padding)
             .when_some(self.height, |this, height| this.h(height))
             .when_some(self.aria_label, |this, label| this.aria_label(label))
+            .when_some(self.accessibility_id, |this, id| this.accessibility_id(id))
             .when_some(self.context_menu_builder, |this, build| {
                 this.context_menu(move |menu, window, cx| build(menu, window, cx))
             })
