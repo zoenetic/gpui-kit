@@ -2,6 +2,7 @@
 use gpui::{App, Pixels, Point, ShapedLine, SharedString, TextAlign, Window, point, px};
 use std::{ops::Range, rc::Rc};
 
+use super::bidi_caret::BidiCaretMap;
 use super::cell_index::CellIndex;
 
 pub(crate) struct InlineFragment {
@@ -41,6 +42,9 @@ pub(crate) struct InputLine {
     pub(crate) width: Pixels,
     pub(crate) text: SharedString,
     content: Content,
+    /// Visual caret map for a shaped row with bidi text. `None` when logical
+    /// order and x agree, where GPUI's own lookups are exact.
+    bidi: Option<BidiCaretMap>,
 }
 // A shaped row is boxed: `ShapedLine` keeps its decoration runs inline, kilobytes
 // per row, and a long wrapped line lays out tens of thousands of unshaped rows
@@ -52,11 +56,13 @@ enum Content {
 }
 impl From<ShapedLine> for InputLine {
     fn from(line: ShapedLine) -> Self {
+        let bidi = BidiCaretMap::new(&line, &line.text);
         Self {
             len: line.len,
             width: line.width,
             text: line.text.clone(),
             content: Content::Text(Box::new(line)),
+            bidi,
         }
     }
 }
@@ -68,6 +74,7 @@ impl InputLine {
             text,
             width,
             content: Content::Inline(fragments),
+            bidi: None,
         }
     }
     /// A long monospace line of which only `shaped` (covering `window`) was
@@ -116,6 +123,7 @@ impl InputLine {
             text: cells.text().clone(),
             width,
             content: Content::Inline(fragments),
+            bidi: None,
         }
     }
 
@@ -146,9 +154,13 @@ impl InputLine {
             width: px(0.),
             text: SharedString::default(),
             content: Content::Inline(Vec::new()),
+            bidi: None,
         }
     }
     pub(crate) fn x_for_index(&self, ix: usize) -> Pixels {
+        if let Some(bidi) = &self.bidi {
+            return bidi.x_for_index(ix);
+        }
         match &self.content {
             Content::Text(line) => line.x_for_index(ix),
             Content::Inline(fragments) => {
@@ -162,6 +174,9 @@ impl InputLine {
         }
     }
     pub(crate) fn closest_index_for_x(&self, x: Pixels) -> usize {
+        if let Some(bidi) = &self.bidi {
+            return bidi.closest_index_for_x(x);
+        }
         match &self.content {
             Content::Text(line) => line.closest_index_for_x(x),
             Content::Inline(fragments) => {
@@ -194,7 +209,11 @@ impl InputLine {
     /// Unlike [`Self::x_for_index`], an inlay at either end is outside them.
     pub(crate) fn x_range_for_chars(&self, range: Range<usize>) -> (Pixels, Pixels) {
         match &self.content {
-            Content::Text(line) => (line.x_for_index(range.start), line.x_for_index(range.end)),
+            Content::Text(_) => {
+                let start = self.x_for_index(range.start);
+                let end = self.x_for_index(range.end);
+                (start.min(end), start.max(end))
+            }
             Content::Inline(fragments) => fragments
                 .iter()
                 .find(|f| f.range.start <= range.start && range.start < f.range.end)
@@ -204,6 +223,9 @@ impl InputLine {
         }
     }
     pub(crate) fn index_for_x(&self, x: Pixels) -> Option<usize> {
+        if let Some(bidi) = &self.bidi {
+            return (x < bidi.width()).then(|| bidi.closest_index_for_x(x));
+        }
         match &self.content {
             Content::Text(line) => line.index_for_x(x),
             Content::Inline(_) => {
