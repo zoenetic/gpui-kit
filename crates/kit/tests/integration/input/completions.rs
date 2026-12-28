@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 use lsp_types::{
     CodeAction, CodeActionDisabled, CompletionContext, CompletionItem, CompletionResponse,
-    CompletionTextEdit, CompletionTriggerKind, Position, Range, TextEdit,
+    CompletionTextEdit, CompletionTriggerKind, InsertTextFormat, Position, Range, TextEdit,
 };
 
 use crate::common;
@@ -38,6 +38,8 @@ struct CompletionRequest {
 #[derive(Default)]
 struct Suggestions {
     requests: RefCell<Vec<CompletionRequest>>,
+    /// Offer this snippet instead of the plain suggestions.
+    snippet: Option<&'static str>,
     deferred: bool,
     pending: RefCell<Vec<Rc<RefCell<PendingResponse>>>>,
 }
@@ -98,14 +100,19 @@ impl CompletionProvider for Suggestions {
         // This fixture uses single-line ASCII identifiers; LSP character
         // positions and byte offsets therefore coincide.
         let prefix = &text[..offset];
-        let items = ["print", "println", "private"]
+        let labels = match self.snippet {
+            Some(_) => vec!["snippet"],
+            None => vec!["print", "println", "private"],
+        };
+        let items = labels
             .into_iter()
             .filter(|label| label.starts_with(prefix))
             .map(|label| CompletionItem {
                 label: label.into(),
+                insert_text_format: self.snippet.map(|_| InsertTextFormat::SNIPPET),
                 text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                     range: Range::new(Position::new(0, 0), Position::new(0, offset as u32)),
-                    new_text: label.into(),
+                    new_text: self.snippet.unwrap_or(label).into(),
                 })),
                 ..Default::default()
             })
@@ -387,8 +394,8 @@ impl Fixture {
 fn typing_opens_completion_and_enter_accepts_without_a_newline(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx);
     fixture.start_completion(cx);
-    // Enter is the production menu-acceptance key. Tab is used for indentation
-    // and inline completion, so it is deliberately not treated as an alias.
+    // Enter accepts the open menu; Tab does too (see
+    // `tab_accepts_the_visible_completion`).
     fixture.press("enter", cx);
     fixture.assert_editor("print", cx);
     assert_eq!(fixture.provider.requests.borrow().len(), 1);
@@ -1194,13 +1201,13 @@ fn tab_indents_instead_of_accepting_popup_and_invalidates_its_response(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn tab_dismisses_visible_completion_without_accepting_it(cx: &mut TestAppContext) {
+fn tab_accepts_the_visible_completion(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx);
     fixture.start_completion(cx);
     fixture.press("tab", cx);
-    fixture.assert_editor("p  ", cx);
+    fixture.assert_editor("print", cx);
     fixture.press("enter", cx);
-    fixture.assert_editor("p  \n", cx);
+    fixture.assert_editor("print\n", cx);
 }
 
 fn protection_invalidates_completion(cx: &mut TestAppContext, disabled: bool) {
@@ -2197,4 +2204,36 @@ fn secondary_click_follows_definition_when_modifier_is_pressed_after_the_pointer
     cx.update(|cx| {
         assert_eq!(fixture.state.read(cx).selected_value(), "target");
     });
+}
+
+#[gpui_kit::test]
+fn tab_walks_through_the_stops_of_an_accepted_snippet(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_provider(
+        cx,
+        Suggestions {
+            snippet: Some("clamp(${1:min}, ${2:max})$0"),
+            ..Default::default()
+        },
+    );
+    fixture.input("s", cx);
+    fixture.press("tab", cx);
+    fixture.assert_editor("clamp(min, max)", cx);
+
+    // The text of a stop is selected, so typing replaces it.
+    fixture.input("0", cx);
+    fixture.press("tab", cx);
+    fixture.input("9", cx);
+    fixture.assert_editor("clamp(0, 9)", cx);
+
+    fixture.press("shift-tab", cx);
+    fixture.input("1", cx);
+    fixture.assert_editor("clamp(1, 9)", cx);
+
+    // The last stop ends the snippet, and Tab indents again.
+    fixture.press("tab", cx);
+    fixture.press("tab", cx);
+    fixture.input(";", cx);
+    fixture.assert_editor("clamp(1, 9);", cx);
+    fixture.press("tab", cx);
+    fixture.assert_editor("clamp(1, 9);  ", cx);
 }

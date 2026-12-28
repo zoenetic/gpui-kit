@@ -141,6 +141,37 @@ impl ListDelegate for MyListDelegate {
 }
 ```
 
+### Items of Different Heights
+
+By default the list measures one item and gives every item its height. Return
+`true` from `variable_item_height` when some items are taller than others, for
+example because their text or buttons wrap at a narrow width:
+
+```rust
+impl ListDelegate for MyListDelegate {
+    fn variable_item_height(&self, _cx: &App) -> bool {
+        true
+    }
+    // ...
+}
+```
+
+Each item is then as tall as its own content at the list's width. Selection, the
+keyboard, sections and `scroll_to_item` work the same way. Section headers and
+footers still share one height each.
+
+Items in view are measured on every render, so call `cx.notify()` when the
+content of one changes. The others are measured over the next frames, both when
+the list opens and when an item in view changes its height, so a long list does
+not pause; its scrollbar may adjust briefly until every item is measured. An item
+that changed out of view is measured when it scrolls in, and the items already in
+view keep their place. Keep `render_item` cheap: it is also called to measure
+items that are not drawn.
+
+A list only knows the width it was last drawn at. Its first frame measures items
+at the width of the window, and the first frame after a resize at the previous
+width, so content that wraps can overlap the next item for that one frame.
+
 ### List Items with Icons and Actions
 
 ```rust
@@ -199,6 +230,35 @@ impl ListDelegate for MyListDelegate {
 let state = cx.new(|cx| ListState::new(delegate, window, cx).searchable(true));
 List::new(&state)
 ```
+
+### Debounce a remote search
+
+Put the delay at the start of the task returned by `perform_search`. When the query changes, the list drops the previous task, canceling its pending timer before it can call your `search_catalog` function.
+
+```rust
+fn perform_search(
+    &mut self,
+    query: &str,
+    _window: &mut Window,
+    cx: &mut Context<ListState<Self>>,
+) -> Task<()> {
+    let query = query.to_owned();
+    cx.spawn(async move |list, cx| {
+        if !query.is_empty() {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(200))
+                .await;
+        }
+        let items = search_catalog(&query).await;
+        _ = list.update(cx, |list, cx| {
+            list.delegate_mut().items = items;
+            cx.notify();
+        });
+    })
+}
+```
+
+Clearing the field skips the delay. `set_query` also calls `perform_search`, so a nonempty query set from code waits the same 200 ms.
 
 ### List with Loading State
 
@@ -294,12 +354,13 @@ let state = cx.new(|cx| ListState::new(delegate, window, cx).multiple(true));
 | Shift-click, `Shift` + `↑/↓` | Selects the range from the anchor, across sections |
 | ⌘-Shift-click | Adds the range to the selection |
 | ⌘A / Ctrl+A | Selects every item, including items added later |
+| `Home` / `End` | Selects only the first or last item, across sections |
 | `Escape` | Clears the selection |
 
-A disabled item is never selected. Clicks on it do nothing, the arrow keys
-pass over it, and Select All or a Shift range that spans it leaves it out, as
-in a macOS table view. Tell the list which items are disabled with
-`ListDelegate::is_item_disabled`, returning the same value you pass to
+A disabled item is never selected. Clicks on it do nothing, the arrow keys,
+`Home` and `End` pass over it, and Select All or a Shift range that spans it
+leaves it out, as in a macOS table view. Tell the list which items are disabled
+with `ListDelegate::is_item_disabled`, returning the same value you pass to
 `ListItem::disabled`. It runs once per visible item while painting, so keep it
 O(1):
 

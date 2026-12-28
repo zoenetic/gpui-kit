@@ -431,6 +431,24 @@ impl InputBaseState<EditorMode> {
             || self.extras.context_menu_content.code_action.open
     }
 
+    /// Confirm the item selected in the completion menu, as Enter does.
+    /// Returns false when no completion menu is open.
+    pub(crate) fn accept_completion_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.extras.context_menu_content.completion.open
+            && self.handle_action_for_context_menu(
+                Box::new(crate::input::Enter {
+                    secondary: false,
+                    shift: false,
+                }),
+                window,
+                cx,
+            )
+    }
+
     pub(crate) fn handle_action_for_context_menu(
         &mut self,
         action: Box<dyn gpui::Action>,
@@ -464,6 +482,12 @@ impl InputBaseState<EditorMode> {
     ) {
         // Clear any existing inline completion on text change
         self.clear_inline_completion(cx);
+
+        // Tab goes to the next stop of a snippet, so a suggestion that would
+        // take it waits until the snippet is over.
+        if self.is_in_snippet() {
+            return;
+        }
 
         let Some(provider) = self.extras.lsp.completion_provider.clone() else {
             return;

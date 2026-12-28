@@ -449,3 +449,29 @@ fn an_inlay_the_application_places_draws_beside_the_hints(cx: &mut TestAppContex
     }
     assert_eq!(fixture.value(cx), TEXT);
 }
+
+#[gpui_kit::test]
+fn an_edit_drops_the_answer_of_a_removed_provider(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, "abcd", vec![hint(3, ": x", InlayHintKind::TYPE)], false);
+    fixture.select(4..4, cx);
+    fixture.input("e", cx);
+    // The provider goes away before it is asked, and the next edit has nobody to ask.
+    fixture
+        .state
+        .update(cx, |state, _| state.lsp_mut().inlay_hint_provider = None);
+    fixture.press("secondary-a", cx);
+    fixture.input("ééé", cx);
+    // Its answer would now be in the middle of a character.
+    cx.background_executor
+        .advance_clock(Duration::from_millis(100));
+    fixture.settle(cx);
+
+    let plain = Fixture::new(cx, "ééé", Vec::new(), false);
+    let end = |fixture: &Fixture, cx: &mut TestAppContext| {
+        fixture.select(6..6, cx);
+        fixture
+            .state
+            .read_with(cx, |state, _| state.cursor_layout().unwrap().0.left())
+    };
+    assert_close(end(&fixture, cx), end(&plain, cx), "end of the text");
+}
