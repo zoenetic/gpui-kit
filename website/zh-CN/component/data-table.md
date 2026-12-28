@@ -301,6 +301,61 @@ let state = cx.new(|cx| {
 });
 ```
 
+启用[多选](#多选)后，表格自己处理修饰键点击，`select_on_modifier_click` 不再生效。
+
+### 多选
+
+`multiple(true)` 允许用户同时选中多行；再加上 `cell_selectable(true)`，还可以选中[一片单元格](#选中一片单元格)。列仍然只能单选。
+
+```rust
+let state = cx.new(|cx| TableState::new(delegate, window, cx).multiple(true));
+```
+
+| 操作 | 结果 |
+| --- | --- |
+| 点击 | 只选中这一行 |
+| ⌘ 点击（Windows 和 Linux 上为 Ctrl 点击） | 加入或移出这一行 |
+| Shift 点击，`Shift` + `↑/↓/Home/End/PageUp/PageDown` | 选中从锚点到当前行的范围；锚点是最近一次不带 Shift 点击的行 |
+| ⌘ Shift 点击 | 把这个范围加入已有选择 |
+| ⌘A / Ctrl+A | 全选，之后新增的行也算选中 |
+| `Escape` | 清除选择 |
+
+没有行标识时，行被排序或筛选后，选择停留在原来的行位置上。在 `TableDelegate::row_key` 里返回稳定的标识，选择就会跟着行走。被筛选隐藏的行仍保持选中，清除筛选后会重新显示为选中。要么每一行都返回标识，要么都不返回。绘制时每个可见行都会调用一次，所以它必须是 O(1) 且不分配内存，最好用 `u64` id：
+
+```rust
+use gpui_component::SelectionKey;
+
+impl TableDelegate for FilesDelegate {
+    fn row_key(&self, row_ix: usize, _: &App) -> Option<SelectionKey> {
+        self.files.get(row_ix).map(|file| SelectionKey::from(file.id))
+    }
+    // ...
+}
+```
+
+在 `perform_sort` 之外修改了行数据时，调用 `refresh(cx)`，让表格重新找到锚点和键盘所在的行。
+
+按问题选开销最小的读取方式：
+
+| 方法 | 开销 | 用途 |
+| --- | --- | --- |
+| `selected_row_count(cx)` | O(1)；有行标识时，`refresh` 后的第一次调用会把每行的标识读一遍 | 标签和确认提示，比如“删除 12 行？”。和 `selected_rows(cx)` 一样只计算当前的行 |
+| `is_row_selected(row_ix, cx)` | O(1) | 决定右键菜单的作用对象：右键的行在选择里就作用于整个选择，否则只作用于这一行 |
+| `selected_rows(cx)` | 有行标识或全选后为 O(行数) | 对每个选中行执行命令 |
+| `set_selected_rows(rows, cx)` | O(传入行数) | 恢复选择 |
+
+多选模式下，只有选择、锚点或键盘所在的行变化时，`selection_events()` 返回的实体才会发出 `SelectionChange`。`TableEvent::SelectRow` 仍然报告键盘所在的行；这一行处于选中状态时，`selected_row()` 返回它。
+
+```rust
+use gpui_component::SelectionChange;
+
+let events = table.read(cx).selection_events().clone();
+let _subscription = cx.subscribe(&events, |this, _, _: &SelectionChange, cx| {
+    let count = this.table.read(cx).selected_row_count(cx);
+    println!("已选 {count} 行");
+});
+```
+
 ### 单元格选择
 
 启用 `cell_selectable(true)` 后：
@@ -320,6 +375,41 @@ state.update(cx, |state, cx| {
     state.set_selected_cell(5, 3, cx);
 });
 ```
+
+#### 选中一片单元格
+
+同时设置 `multiple(true)` 时，用户可以选中一个矩形范围内的单元格：
+
+```rust
+let state = cx.new(|cx| {
+    TableState::new(delegate, window, cx)
+        .multiple(true)
+        .cell_selectable(true)
+});
+```
+
+| 操作 | 结果 |
+| --- | --- |
+| Shift 点击，`Shift` + `↑/↓/←/→/Home/End/PageUp/PageDown` | 选中从锚点到当前单元格的范围；锚点是最近一次不带 Shift 选中的单元格 |
+| 拖动 | 选中拖过的单元格，拖到边缘时自动滚动 |
+| ⌘A / Ctrl+A | 已选中单元格时，选中所有单元格 |
+| ⌘C / Ctrl+C | 复制选中的单元格 |
+| 点击，或按方向键 | 回到只选中一个单元格 |
+| `Escape` | 清除选择 |
+
+`selected_cells()` 返回这个范围的行和列，`selected_cell()` 返回键盘所在的单元格，它是范围的一个角。两者有变化时，`selection_events()` 发出 `SelectionChange`。范围内如果有 `selectable(false)` 的列，这一列的单元格不会被选中。
+
+行重新排序时，范围留在原来的位置，实现了 `TableDelegate::row_key` 也一样。`refresh` 之后如果少了行或列，范围只保留还在的部分。
+
+```rust
+if let Some((rows, cols)) = state.read(cx).selected_cells() {
+    println!("行 {rows:?}，列 {cols:?}");
+}
+```
+
+同时启用 `multiple(true)` 和 `cell_selectable(true)` 后，复制选区与导出数据都使用 `cell_text`。请确认委托返回的文本适合写入剪贴板。复制时会跳过不可选的列，并为带有制表符或换行的单元格加上引号，方便粘贴到电子表格。
+
+菜单项可以向聚焦的表格派发 `gpui_kit::component::input::Copy`。已选中的文本优先。选中整行或选区内没有文本时，复制由应用处理。
 
 ### 读取和写入选中状态
 
@@ -399,6 +489,32 @@ impl TableDelegate for MyTableDelegate {
 
 也可以在代码中调用 `TableState::fit_col(col_ix, window, cx)`，并用 `TableState::col_width(col_ix)` 读取列当前的绘制宽度。
 
+### 让列占满剩余宽度
+
+末尾的路径、描述等列需要占满其他列留下的宽度时，让 `TableDelegate::fill_column` 对该列返回 `true`。表格宽度变化时，列宽会随之调整：
+
+```rust
+impl TableDelegate for MyTableDelegate {
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        match col_ix {
+            0 => Column::new("name", "Name").width(px(180.)),
+            1 => Column::new("size", "Size").width(px(80.)),
+            _ => Column::new("path", "Path").min_width(px(120.)),
+        }
+    }
+
+    fn fill_column(&self, col_ix: usize, _: &App) -> bool {
+        col_ix == 2
+    }
+}
+```
+
+- 列宽不会小于 `min_width`，空间不足时表格改为横向滚动。`width` 和 `max_width` 不限制占满后的宽度，但 `max_width` 仍然限制手动调整。
+- 多个这样的列平分剩余宽度。
+- 用户手动调整过的列会保持调整后的宽度，直到调用 `TableState::refresh`。恢复已保存的列宽时，把它设为该列的 `width`，并让 `fill_column` 对该列返回 `false`。
+- 固定列始终使用自己的宽度。
+- 有列占满剩余宽度时，表格不再渲染 `render_last_empty_col`，最后一列与表格边缘对齐。
+
 ## 无限加载
 
 如果你的数据来自分页接口或流式加载，可以在 delegate 中实现按需加载：
@@ -460,6 +576,8 @@ fn th_bg(&self, col_ix: usize, cx: &App) -> Option<Background> {
 - `PageUp/PageDown` 按页移动
 - `Escape` 清除选中
 
+启用 `multiple(true)` 后，`Shift` 加上面任一纵向按键会从锚点扩展选择，`⌘A`（Windows 和 Linux 上为 `Ctrl+A`）选中所有行。
+
 两种模式下，Tab 和 Shift+Tab 都会把焦点移出表格：整个表格只占一个 Tab 停靠点。
 
 ### 单元格选择模式
@@ -487,9 +605,16 @@ fn th_bg(&self, col_ix: usize, cx: &App) -> Option<Background> {
 - `cell_selectable(bool)`
 - `row_selectable(bool)`
 - `col_selectable(bool)`
+- `multiple(bool)` - 允许同时选中多行；再加上 `cell_selectable(true)`，还可以选中一片单元格
+- `selected_rows(cx)` - 按显示顺序返回所有选中行
+- `set_selected_rows(rows, cx)` - 替换选中的行
+- `is_row_selected(row_ix, cx)` - 某一行是否选中，O(1)
+- `selected_row_count(cx)` - 选中行数，O(1)
+- `selection_events()` - 多选变化时发出 `SelectionChange` 的实体
 - `selection()` - 以 `TableSelection` 返回当前选中状态
 - `set_selection(selection, cx)` - 以 `TableSelection` 设置选中状态，`TableSelection::None` 表示清除
 - `selected_cell()` - 仅在选中单元格时有值
+- `selected_cells()` - 返回选中单元格的行和列，仅在选中单元格时有值
 - `set_selected_cell(row_ix, col_ix, cx)`
 - `selected_row()` - 仅在行本身被选中时有值
 - `selected_col()` - 仅在列本身被选中时有值

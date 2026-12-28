@@ -13,6 +13,14 @@ use gpui_kit::component::{
 
 use crate::story_toolbar_group;
 
+pub fn init(cx: &mut App) {
+    cx.bind_keys([gpui_kit::KeyBinding::new(
+        "f2",
+        Rename,
+        Some("Input && mode == editor"),
+    )]);
+}
+
 const EXAMPLE_CODE: &str = include_str!("./editor_preview.rs");
 
 /// Words chosen so `fl` and `log` light up different spans under each highlighter.
@@ -23,6 +31,15 @@ const COMPLETION_WORDS: [&str; 6] = [
     "fallback",
     "dialog_log",
     "catalog",
+];
+
+/// Snippets, offered next to the words: their label and what they insert.
+const COMPLETION_SNIPPETS: [(&str, &str); 2] = [
+    ("clamp", "clamp(${1:value}, ${2:min}, ${3:max})"),
+    (
+        "for",
+        "for ${1:item} in ${2:items} {\n\tprintln!(\"{$1}\");$0\n}",
+    ),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,6 +119,7 @@ pub struct EditorStory {
     editor_state: Entity<EditorState>,
     decorations_state: Entity<EditorState>,
     completions_state: Entity<EditorState>,
+    signature_help_state: Entity<EditorState>,
     _decorations: TextDecorationCollection,
     _range_decorations: RangeDecorationCollection,
     _gutter_decorations: GutterDecorationCollection,
@@ -119,7 +137,7 @@ impl super::Story for EditorStory {
     }
 
     fn description() -> &'static str {
-        "Code editor with theme-aware syntax highlighting and folding."
+        "Code editor with theme-aware syntax highlighting and folding. Press F2 to rename a word."
     }
 
     fn closable() -> bool {
@@ -138,14 +156,19 @@ impl EditorStory {
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor_state = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .language("rust")
                 .folding(true)
                 .tab_size(TabSize {
                     tab_size: 4,
                     ..Default::default()
                 })
-                .default_value(EXAMPLE_CODE)
+                .default_value(EXAMPLE_CODE);
+            state.lsp_mut().rename_provider = Some(Rc::new(StoryNames));
+            state
+        });
+        editor_state.update(cx, |state, _| {
+            state.lsp_mut().document_highlight_provider = Some(Rc::new(StoryHighlights));
         });
 
         // WASM ships without tree-sitter grammars, so it swaps in the `syntect`
@@ -294,10 +317,19 @@ impl EditorStory {
             state
         });
 
+        let signature_help_state = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language("text")
+                .default_value(SIGNATURE_HELP_TEXT);
+            state.lsp_mut().signature_help_provider = Some(Rc::new(StorySignatures));
+            state
+        });
+
         Self {
             editor_state,
             decorations_state,
             completions_state,
+            signature_help_state,
             _decorations: decorations,
             _range_decorations: range_decorations,
             _gutter_decorations: gutter_decorations,
@@ -468,7 +500,7 @@ impl Render for EditorStory {
                     .justify_between()
                     .child(
                         TabBar::new("editor-story-tabs")
-                            .w(px(420.))
+                            .w(px(540.))
                             .underline()
                             .selected_index(self.active_tab)
                             .on_click(cx.listener(|this, selected: &usize, _, cx| {
@@ -477,7 +509,8 @@ impl Render for EditorStory {
                             }))
                             .child("Code")
                             .child("Decorations")
-                            .child("Completions"),
+                            .child("Completions")
+                            .child("Signature Help"),
                     )
                     .child(self.render_toolbar(cx)),
             )
@@ -495,11 +528,29 @@ impl Render for EditorStory {
                                 .with_active_line_number_color(cx.theme().foreground),
                         )
                         .into_any_element(),
+                    3 => v_flex()
+                        .size_full()
+                        .gap_2()
+                        .child(
+                            Label::new(
+                                "Type ( after clamp or format_price, and a comma for the next argument.",
+                            )
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            self.styled_editor(&self.signature_help_state)
+                                .flex_1()
+                                .min_h_0(),
+                        )
+                        .into_any_element(),
                     _ => v_flex()
                         .size_full()
                         .gap_2()
                         .child(
-                            Label::new("Type fl or log to compare highlights.")
+                            Label::new(
+                                "Type fl or log to compare highlights, or for to insert a snippet.",
+                            )
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground),
                         )
@@ -521,19 +572,212 @@ struct StoryCompletions {
 impl CompletionProvider for StoryCompletions {
     fn completions(
         &self,
-        _text: &Rope,
-        _offset: usize,
+        text: &Rope,
+        offset: usize,
         trigger: lsp_types::CompletionContext,
         _window: &mut Window,
         _cx: &mut App,
     ) -> Task<anyhow::Result<lsp_types::CompletionResponse>> {
         let query = trigger.trigger_character.unwrap_or_default();
-        let items = completion_items(self.highlight.get(), &query);
+        let mode = self.highlight.get();
+        let mut items = completion_items(mode, &query);
+        let word = lsp_types::Range::new(
+            text.offset_to_position(offset.saturating_sub(query.len())),
+            text.offset_to_position(offset),
+        );
+        items.extend(
+            COMPLETION_SNIPPETS
+                .into_iter()
+                .filter(|(label, _)| mode.matches(&query, label))
+                .map(|(label, snippet)| lsp_types::CompletionItem {
+                    insert_text_format: Some(lsp_types::InsertTextFormat::SNIPPET),
+                    text_edit: Some(lsp_types::CompletionTextEdit::Edit(
+                        lsp_types::TextEdit::new(word, snippet.into()),
+                    )),
+                    ..completion_item(label)
+                }),
+        );
         Task::ready(Ok(lsp_types::CompletionResponse::Array(items)))
     }
 
     fn is_completion_trigger(&self, _offset: usize, _new_text: &str, _cx: &mut App) -> bool {
         true
+    }
+}
+
+/// Finds every use of the word at the caret. The one after `let`, `mut` or
+/// `fn` is where the name is written.
+struct StoryHighlights;
+
+impl DocumentHighlightProvider for StoryHighlights {
+    fn document_highlights(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<lsp_types::DocumentHighlight>>> {
+        // It answers on the main thread, so it leaves long texts alone.
+        const MAX_LEN: usize = 8 * 1024;
+        if text.len() > MAX_LEN {
+            return Task::ready(Ok(Vec::new()));
+        }
+
+        // `word_at` finds no word at the end of the text.
+        let name = text.word_at(offset.min(text.len().saturating_sub(1)));
+        let value = text.to_string();
+        let mut examined = 0;
+        let highlights = value
+            .match_indices(&name)
+            .filter_map(|(ix, name)| {
+                // Read a longer word once: it can contain the name many times.
+                if ix < examined {
+                    return None;
+                }
+                let range = text.word_range(ix)?;
+                examined = range.end;
+                (range.len() == name.len()).then_some(range)
+            })
+            .map(|range| {
+                let is_write = ["let ", "mut ", "fn "]
+                    .iter()
+                    .any(|keyword| value[..range.start].ends_with(keyword));
+                lsp_types::DocumentHighlight {
+                    range: lsp_types::Range::new(
+                        text.offset_to_position(range.start),
+                        text.offset_to_position(range.end),
+                    ),
+                    kind: is_write.then_some(lsp_types::DocumentHighlightKind::WRITE),
+                }
+            })
+            .collect();
+        Task::ready(Ok(highlights))
+    }
+}
+
+const SIGNATURE_HELP_TEXT: &str = "let value = clamp\nlet price = format_price\n";
+
+/// The functions the Signature Help tab knows: a label and its parameters,
+/// each with a line of documentation.
+const STORY_SIGNATURES: [(&str, &str, &[(&str, &str)]); 2] = [
+    (
+        "clamp",
+        "fn clamp(value: f32, min: f32, max: f32) -> f32",
+        &[
+            ("value: f32", "The number to restrict."),
+            ("min: f32", "The lower bound."),
+            ("max: f32", "The upper bound, at least `min`."),
+        ],
+    ),
+    (
+        "format_price",
+        "fn format_price(amount: f64, currency: &str, decimals: usize) -> String",
+        &[
+            ("amount: f64", "The price in the currency's major unit."),
+            ("currency: &str", "An ISO 4217 code, such as `USD`."),
+            ("decimals: usize", "Digits after the decimal point."),
+        ],
+    ),
+];
+
+/// Answers for the caret inside the parentheses of a known function, with
+/// the argument the caret is in as the active parameter.
+struct StorySignatures;
+
+impl SignatureHelpProvider for StorySignatures {
+    fn signature_help(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _context: lsp_types::SignatureHelpContext,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Task<anyhow::Result<Option<lsp_types::SignatureHelp>>> {
+        let before = text.slice(..offset).to_string();
+        let mut depth = 0;
+        let mut commas = 0;
+        for (ix, ch) in before.char_indices().rev() {
+            match ch {
+                ')' => depth += 1,
+                '(' if depth > 0 => depth -= 1,
+                '(' => {
+                    let name = before[..ix]
+                        .rsplit(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                        .next()
+                        .unwrap_or_default();
+                    let help = STORY_SIGNATURES
+                        .iter()
+                        .find(|(known, _, _)| *known == name)
+                        .map(|(_, label, parameters)| lsp_types::SignatureHelp {
+                            signatures: vec![lsp_types::SignatureInformation {
+                                label: (*label).into(),
+                                documentation: None,
+                                parameters: Some(
+                                    parameters
+                                        .iter()
+                                        .map(|(label, documentation)| {
+                                            lsp_types::ParameterInformation {
+                                                label: lsp_types::ParameterLabel::Simple(
+                                                    (*label).into(),
+                                                ),
+                                                documentation: Some(
+                                                    lsp_types::Documentation::String(
+                                                        (*documentation).into(),
+                                                    ),
+                                                ),
+                                            }
+                                        })
+                                        .collect(),
+                                ),
+                                active_parameter: None,
+                            }],
+                            active_signature: None,
+                            active_parameter: Some(commas),
+                        });
+                    return Task::ready(Ok(help));
+                }
+                ',' if depth == 0 => commas += 1,
+                _ => {}
+            }
+        }
+        Task::ready(Ok(None))
+    }
+
+    fn is_signature_help_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
+        new_text == "(" || new_text == ","
+    }
+}
+
+/// Renames every word of the text that is the same as the one at the caret.
+struct StoryNames;
+
+impl RenameProvider for StoryNames {
+    fn rename(
+        &self,
+        text: &Rope,
+        offset: usize,
+        new_name: &str,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<lsp_types::TextEdit>>> {
+        // It looks for the name on the UI thread, unlike a language server.
+        if text.len() > 10_000 {
+            return Task::ready(Err(anyhow::anyhow!("This text is too long to search.")));
+        }
+        if Rope::from(new_name).word_range(0) != Some(0..new_name.len()) {
+            return Task::ready(Err(anyhow::anyhow!("A name has no spaces or symbols.")));
+        }
+        let name = text.word_at(offset);
+        let edits = (text.to_string().match_indices(&name))
+            .map(|(start, name)| start..start + name.len())
+            .filter(|word| text.word_range(word.start).as_ref() == Some(word))
+            .map(|word| {
+                let start = text.offset_to_position(word.start);
+                let range = lsp_types::Range::new(start, text.offset_to_position(word.end));
+                lsp_types::TextEdit::new(range, new_name.into())
+            })
+            .collect();
+        Task::ready(Ok(edits))
     }
 }
 

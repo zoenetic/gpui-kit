@@ -12,6 +12,7 @@ extend-ignore-re = [
     'pt-BR: "Alteração atual"',
     'pt-BR: "Aceitar a atual"',
     'pt-BR: "Atual aceita"',
+    'pt-BR: "Ative uma tecnologia assistiva para inspecionar a árvore de acessibilidade\."',
     # Valid Spanish translation of "Conflicts".
     'es: "Conflictos"',
     # Valid Danish translations.
@@ -24,12 +25,15 @@ extend-ignore-re = [
     'da: "Nulstil alle"',
     'da: "Giv %\{value\} ud af %\{max\}"',
     # Valid French translations.
+    'fr: "Aucun libellé explicite"',
     'fr: "Aucun paramètre correspondant"',
     'fr: "Noter %\{value\} sur %\{max\}"',
     'fr: "Diapositive %\{current\} sur %\{total\}"',
     'fr: "Question %\{current\} sur %\{total\}"',
     'fr: "Conflits"',
     'fr: "Ancêtre commun"',
+    # The French word for "window", with its accented letter escaped.
+    'fen\\u\{ea\}tre',
     # A drag's selection that stops three letters into "gamma".
     '"gam"',
 ]

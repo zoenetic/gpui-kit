@@ -141,6 +141,25 @@ impl ListDelegate for MyListDelegate {
 }
 ```
 
+### 不同高度的列表项
+
+默认情况下，List 只测量一个列表项，并让所有列表项使用它的高度。如果有的列表项更高，例如文字或按钮在较窄的宽度下会换行，请让 `variable_item_height` 返回 `true`：
+
+```rust
+impl ListDelegate for MyListDelegate {
+    fn variable_item_height(&self, _cx: &App) -> bool {
+        true
+    }
+    // ...
+}
+```
+
+此时每个列表项的高度由自身内容在列表宽度下的高度决定。选择、键盘操作、分组和 `scroll_to_item` 的用法不变。分组的标题和页脚仍各自使用统一的高度。
+
+可见的列表项在每次渲染时都会测量，因此内容变化后调用 `cx.notify()` 即可。列表打开时，以及某个可见列表项的高度变化后，其余列表项会在随后几帧内分批测量，因此长列表不会卡顿，只是全部测完前滚动条可能会略有调整。在可见范围之外变化的列表项会在滚动进入时重新测量，已显示的列表项位置不变。测量未显示的列表项时也会调用 `render_item`，请保持它足够轻量。
+
+列表只知道自己上次绘制时的宽度。第一帧按窗口宽度测量列表项，调整大小后的第一帧按之前的宽度测量，因此会换行的内容可能在这一帧与下一项重叠。
+
 ### 带图标和操作的列表项
 
 ```rust
@@ -199,6 +218,35 @@ impl ListDelegate for MyListDelegate {
 let state = cx.new(|cx| ListState::new(delegate, window, cx).searchable(true));
 List::new(&state)
 ```
+
+### 为远程搜索添加防抖
+
+在 `perform_search` 返回的任务开头等待 200 毫秒。查询内容变化时，列表会丢弃上一个任务。如果计时尚未结束，任务就会取消，不会调用你的 `search_catalog` 函数。
+
+```rust
+fn perform_search(
+    &mut self,
+    query: &str,
+    _window: &mut Window,
+    cx: &mut Context<ListState<Self>>,
+) -> Task<()> {
+    let query = query.to_owned();
+    cx.spawn(async move |list, cx| {
+        if !query.is_empty() {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(200))
+                .await;
+        }
+        let items = search_catalog(&query).await;
+        _ = list.update(cx, |list, cx| {
+            list.delegate_mut().items = items;
+            cx.notify();
+        });
+    })
+}
+```
+
+清空搜索框时会跳过等待。`set_query` 也会调用 `perform_search`，所以通过代码设置非空查询时同样会等待 200 毫秒。
 
 ### 加载状态
 
@@ -273,6 +321,64 @@ let _subscription = cx.subscribe(&state, |_, _, event: &ListEvent, _| {
             println!("Selection cancelled");
         }
     }
+});
+```
+
+### 多选
+
+`multiple(true)` 允许用户同时选中多项。此时点击只选中，不确认；双击或按 `Enter` 才确认键盘所在的项并发出 `ListEvent::Confirm`。单选列表保持点击即确认，选择器和命令面板依赖这一行为。
+
+```rust
+let state = cx.new(|cx| ListState::new(delegate, window, cx).multiple(true));
+```
+
+| 操作 | 结果 |
+| --- | --- |
+| 点击 | 只选中这一项 |
+| ⌘ 点击（Windows 和 Linux 上为 Ctrl 点击） | 加入或移出这一项 |
+| Shift 点击，`Shift` + `↑/↓` | 选中从锚点到当前项的范围，可以跨分组 |
+| ⌘ Shift 点击 | 把这个范围加入已有选择 |
+| ⌘A / Ctrl+A | 全选，之后新增的项也算选中 |
+| `Home` / `End` | 只选中第一项或最后一项，可以跨分组 |
+| `Escape` | 清除选择 |
+
+禁用的项永远不会被选中：点击它没有反应，方向键、`Home` 和 `End` 会跳过它，全选或 Shift 范围经过它时也不包含它，与 macOS 表格视图一致。用 `ListDelegate::is_item_disabled` 告诉列表哪些项被禁用，返回值与传给 `ListItem::disabled` 的值保持一致。绘制时每个可见项都会调用一次，所以它必须是 O(1)：
+
+```rust
+impl ListDelegate for ContactsDelegate {
+    fn is_item_disabled(&self, ix: IndexPath, _: &App) -> bool {
+        self.contacts.get(ix.row).is_some_and(|contact| contact.archived)
+    }
+    // ...
+}
+```
+
+只设置 `ListItem::disabled` 只会改变项的外观；不实现 `is_item_disabled` 时，列表仍会选中它。
+
+列表通过 `Selectable::selected` 告诉每一项是否选中，所以自定义的列表项必须使用这里传入的值，而不是自己记录的选中索引。
+
+在 `ListDelegate::item_key` 里返回稳定的标识，搜索后选择会跟着项走；没有标识时，搜索会清除选择。被搜索隐藏的项仍保持选中，重新出现时会显示为选中。要么每一项都返回标识，要么都不返回。绘制时每个可见项都会调用一次，所以它必须是 O(1) 且不分配内存，最好用 `u64` id：
+
+```rust
+use gpui_component::SelectionKey;
+
+impl ListDelegate for ContactsDelegate {
+    fn item_key(&self, ix: IndexPath, _: &App) -> Option<SelectionKey> {
+        self.contacts.get(ix.row).map(|contact| SelectionKey::from(contact.id))
+    }
+    // ...
+}
+```
+
+用 `selected_indices(cx)` 读取选择（会扫描所有项），用 `set_selected_indices(indices, window, cx)` 替换选择。多选模式下，只有选择变化时，`selection_events()` 返回的实体才会发出 `SelectionChange`。请在这个事件或 `ListEvent::Confirm` 的订阅回调里读取状态，不要在 `ListDelegate::confirm` 里读：它运行时状态正在更新。
+
+```rust
+use gpui_component::SelectionChange;
+
+let events = state.read(cx).selection_events().clone();
+let _subscription = cx.subscribe(&events, |this, _, _: &SelectionChange, cx| {
+    let count = this.state.read(cx).selected_indices(cx).len();
+    println!("已选 {count} 项");
 });
 ```
 

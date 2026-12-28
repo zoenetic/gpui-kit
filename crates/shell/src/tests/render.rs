@@ -4536,6 +4536,53 @@ export default class Surface extends View {
 }
 
 #[gpui::test]
+fn background_opacity_compounds_like_gpui(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::init(cx));
+
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+
+    // GPUI's `Background::opacity` scales the alpha it already has, with each
+    // factor clamped to 0..1, so chained calls multiply.
+    let source = r##"
+import { View, div, Background } from "gpui-kit";
+
+const red = Background.solid("#ff0000");
+
+export default class Surface extends View {
+  render() {
+    return div()
+      .child(div().bg(red.opacity(0.5).opacity(0.5)))
+      .child(div().bg(red.opacity(0.5).opacity(4)))
+      .child(div().bg(red.opacity(0.8)));
+  }
+}
+"##;
+
+    let view_type = runtime.load_source("surface", source).expect("load");
+    let window = cx.add_window(|_, _| Empty);
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+    let object = context
+        .update(|window, cx| runtime.instantiate(&view_type, window, cx))
+        .expect("instantiate");
+
+    let tree = context.update(|window, cx| {
+        runtime
+            .render_to_spec(&object, None, window, cx)
+            .expect("render")
+    });
+
+    let opacities = tree
+        .match_indices("opacity: ")
+        .map(|(at, label)| {
+            let rest = &tree[at + label.len()..];
+            rest[..rest.find([',', ' ', '}']).unwrap_or(rest.len())].to_string()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(opacities, ["0.25", "0.5", "0.8"], "{tree}");
+}
+
+#[gpui::test]
 fn structured_paint_arguments_fail_where_they_were_written(cx: &mut TestAppContext) {
     for (body, expected) in [
         (
@@ -6552,6 +6599,59 @@ export default class Reloading extends View {
     std::fs::remove_dir_all(&directory).ok();
 }
 
+/// `./chart.config` is `chart.config.js`: a name with a dot of its own keeps
+/// it, rather than having it replaced.
+#[gpui::test]
+fn an_import_without_js_keeps_the_dots_in_its_name(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::init(cx));
+
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+
+    let directory =
+        std::env::temp_dir().join(format!("gpui-shell-dotted-import-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("temp directory");
+    for (name, source) in [
+        (
+            "main.js",
+            r#"
+import { View } from "gpui-kit";
+import { v_flex } from "gpui-base";
+import { caption } from "./chart";
+import { config } from "./chart.config";
+import { theme } from "./chart.theme.js";
+
+export default class Dotted extends View {
+  render(cx) {
+    return v_flex().child(`${caption} ${config} ${theme}`);
+  }
+}
+"#,
+        ),
+        (
+            "chart.js",
+            "export const caption = \"the chart\", config = \"wrong\";\n",
+        ),
+        ("chart.config.js", "export const config = \"its config\";\n"),
+        ("chart.theme.js", "export const theme = \"its theme\";\n"),
+    ] {
+        std::fs::write(directory.join(name), source).expect("write a module");
+    }
+
+    let window = cx.add_window(|_, _| Empty);
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+    let view_type = runtime.load_app(&directory, "main.js").expect("load");
+    let object = context
+        .update(|window, cx| runtime.instantiate(&view_type, window, cx))
+        .expect("instantiate");
+    let spec = context
+        .update(|window, cx| runtime.render_to_spec(&object, None, window, cx))
+        .expect("render");
+    assert!(spec.contains("the chart its config its theme"), "{spec}");
+
+    std::fs::remove_dir_all(&directory).ok();
+}
+
 #[gpui::test]
 fn oversized_entry_and_imported_modules_are_refused(cx: &mut TestAppContext) {
     cx.update(crate::init);
@@ -8547,7 +8647,7 @@ export default class Surface extends View {
         "every documented name must be reachable under that name: {tree}"
     );
     assert!(
-        tree.contains("items=5") && tree.contains("grid=true"),
+        tree.contains("items=6") && tree.contains("grid=true"),
         "the two calculations must answer something usable, not an empty list: {tree}"
     );
 }
@@ -8762,7 +8862,7 @@ export default class Pager extends View {
         "a page number beyond what a script receives must be refused: {tree}"
     );
     assert!(
-        tree.contains("largest=6 items"),
+        tree.contains("largest=8 items"),
         "the largest representable total still lays out: {tree}"
     );
 }

@@ -3,9 +3,9 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Action, App, ClickEvent, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement, Pixels, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
-    StyleRefinement, Styled, Window, div,
+    Action, App, ClickEvent, FocusHandle, InteractiveElement as _, IntoElement, ParentElement,
+    Pixels, RenderOnce, Role, SharedString, StatefulInteractiveElement as _, StyleRefinement,
+    Styled, Window, div,
 };
 use smallvec::SmallVec;
 
@@ -87,16 +87,8 @@ impl AlertDialogTrigger {
     }
 }
 impl RenderOnce for AlertDialogTrigger {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        div()
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                if let Some(handle) = self.handle.as_ref() {
-                    handle.set_open(true, DialogChangeReason::TriggerPress, window, cx);
-                }
-                (self.open)(window, cx);
-                cx.stop_propagation();
-            })
-            .child(self.trigger)
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        crate::dialog::trigger_element(self.trigger, self.handle, self.open, window, cx)
     }
 }
 
@@ -318,8 +310,18 @@ impl AlertDialog {
         self
     }
     #[doc(hidden)]
+    pub fn stacked_layer(mut self, id: usize, index: usize, topmost: bool) -> Self {
+        self.0 = self.0.stacked_layer(id, index, topmost);
+        self
+    }
+    #[doc(hidden)]
     pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
         self.0 = self.0.accessibility_label(label);
+        self
+    }
+    #[doc(hidden)]
+    pub fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.0 = self.0.accessibility_id(id);
         self
     }
     #[doc(hidden)]

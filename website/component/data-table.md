@@ -383,6 +383,73 @@ let state = cx.new(|cx| {
 });
 ```
 
+With [multiple selection](#multiple-selection) the table handles modified clicks
+itself and ignores `select_on_modifier_click`.
+
+### Multiple Selection
+
+`multiple(true)` lets users select more than one row, and a
+[range of cells](#cell-ranges) with `cell_selectable(true)`. Columns stay
+single-selection.
+
+```rust
+let state = cx.new(|cx| TableState::new(delegate, window, cx).multiple(true));
+```
+
+| Gesture | Result |
+| --- | --- |
+| Click | Selects only that row |
+| ⌘-click (Ctrl-click on Windows and Linux) | Adds or removes the row |
+| Shift-click, `Shift` + `↑/↓/Home/End/PageUp/PageDown` | Selects the range from the anchor, the row last clicked without Shift |
+| ⌘-Shift-click | Adds the range to the selection |
+| ⌘A / Ctrl+A | Selects every row, including rows added later |
+| `Escape` | Clears the selection |
+
+Without row keys, the selection stays on row positions when rows are sorted or
+filtered. Return a stable identity from `TableDelegate::row_key` to keep it on
+its rows instead. Rows a filter hides stay selected and show it again when the
+filter is cleared. Return a key for every row or for none. The method is called
+once per visible row while painting, so keep it O(1) and allocation-free; a
+`u64` id is best:
+
+```rust
+use gpui_component::SelectionKey;
+
+impl TableDelegate for FilesDelegate {
+    fn row_key(&self, row_ix: usize, _: &App) -> Option<SelectionKey> {
+        self.files.get(row_ix).map(|file| SelectionKey::from(file.id))
+    }
+    // ...
+}
+```
+
+Call `refresh(cx)` after changing the rows outside `perform_sort`, so the table
+finds the anchor and the row the keyboard is on again.
+
+Read the selection with the cheapest call that answers the question:
+
+| Method | Cost | Use |
+| --- | --- | --- |
+| `selected_row_count(cx)` | O(1); with keys, the first call after `refresh` reads every key once | Labels and confirmation prompts, such as "Delete 12 rows?". Counts only current rows, like `selected_rows(cx)` |
+| `is_row_selected(row_ix, cx)` | O(1) | Context menu targeting: act on the selection when the right-clicked row is in it, otherwise on that row alone |
+| `selected_rows(cx)` | O(rows) with keys or after Select All | Running a command on every selected row |
+| `set_selected_rows(rows, cx)` | O(rows given) | Restoring a selection |
+
+In multiple mode the entity returned by `selection_events()` emits
+`SelectionChange` only when the selection, the anchor or the row the keyboard
+is on changes. `TableEvent::SelectRow` still reports that row, and
+`selected_row()` returns it while it is selected.
+
+```rust
+use gpui_component::SelectionChange;
+
+let events = table.read(cx).selection_events().clone();
+let _subscription = cx.subscribe(&events, |this, _, _: &SelectionChange, cx| {
+    let count = this.table.read(cx).selected_row_count(cx);
+    println!("{count} selected");
+});
+```
+
 ### Reading and Writing the Selection
 
 A table holds one selection at a time: nothing, a row, a column, or a cell.
@@ -480,6 +547,39 @@ impl TableDelegate for MyTableDelegate {
 
 `TableState::fit_col(col_ix, window, cx)` does the same from code, and
 `TableState::col_width(col_ix)` reads the width a column is drawn at now.
+
+#### Filling the Remaining Width
+
+Return `true` from `TableDelegate::fill_column` for a column that should take
+the width the other columns leave, such as a trailing path or description. It
+follows the table as the table is resized:
+
+```rust
+impl TableDelegate for MyTableDelegate {
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        match col_ix {
+            0 => Column::new("name", "Name").width(px(180.)),
+            1 => Column::new("size", "Size").width(px(80.)),
+            _ => Column::new("path", "Path").min_width(px(120.)),
+        }
+    }
+
+    fn fill_column(&self, col_ix: usize, _: &App) -> bool {
+        col_ix == 2
+    }
+}
+```
+
+- The column is never narrower than its `min_width`; the table scrolls
+  horizontally instead. Its `width` and `max_width` do not limit it, though
+  `max_width` still limits a resize.
+- Several such columns share the width evenly.
+- A column the user resizes keeps that width until `TableState::refresh`. To
+  restore a saved width, set it as the column's `width` and return `false` from
+  `fill_column` for that column.
+- Fixed columns keep their own width.
+- The table leaves out `render_last_empty_col` while a column fills, so the last
+  column ends at the table's edge.
 
 ### Infinite Loading / Pagination
 
@@ -680,6 +780,51 @@ When cell selection is enabled:
 - **Right-click support**: Show context menus specific to cell content
 - **Visual feedback**: Selected cells show highlight with border
 
+#### Cell Ranges
+
+With `multiple(true)` as well, users can select a rectangle of cells:
+
+```rust
+let state = cx.new(|cx| {
+    TableState::new(delegate, window, cx)
+        .multiple(true)
+        .cell_selectable(true)
+});
+```
+
+| Gesture | Result |
+| --- | --- |
+| Shift-click, `Shift` + `↑/↓/←/→/Home/End/PageUp/PageDown` | Selects the cells from the anchor, the cell last selected without Shift |
+| Drag | Selects the cells it covers, and scrolls at the edges |
+| ⌘A / Ctrl+A | Selects every cell while a cell is selected |
+| ⌘C / Ctrl+C | Copies the selected cells |
+| Click, or an arrow key | Selects one cell again |
+| `Escape` | Clears the selection |
+
+`selected_cells()` returns the rows and columns of the range, and
+`selected_cell()` the cell the keyboard is on, one of its corners.
+`selection_events()` emits `SelectionChange` when either changes. The cells of a
+column with `selectable(false)` inside the range are not selected.
+
+The range stays in its place when the rows are sorted, also with
+`TableDelegate::row_key`. When rows or columns are gone after `refresh`, it keeps
+the ones that are left.
+
+```rust
+if let Some((rows, cols)) = state.read(cx).selected_cells() {
+    println!("rows {rows:?}, columns {cols:?}");
+}
+```
+
+With both `multiple(true)` and `cell_selectable(true)`, copying a cell range
+uses the same `cell_text` as export. Check that the text your delegate returns
+is suitable for the clipboard. The table skips columns that cannot be selected
+and quotes cells with tabs or line breaks so they paste into a spreadsheet.
+
+For a menu item, dispatch `gpui_kit::component::input::Copy` to the focused
+table. Selected text takes precedence. For a row selection or a range with
+no text, the table leaves Copy to the application.
+
 #### Programmatic Cell Selection
 
 ```rust
@@ -751,6 +896,10 @@ impl TableDelegate for MyTableDelegate {
 - `PageUp/PageDown` - Navigate by page
 - `Escape` - Clear selection
 
+With `multiple(true)`, `Shift` with any of the vertical keys above extends the
+selection from the anchor, and `⌘A` (`Ctrl+A` on Windows and Linux) selects
+every row.
+
 Tab and Shift+Tab move focus out of the table in both modes: the table is one tab stop.
 
 ### Cell Selection Mode
@@ -786,9 +935,16 @@ Tab and Shift+Tab move focus out of the table in both modes: the table is one ta
 - `cell_selectable(bool)` - Enable/disable cell selection
 - `row_selectable(bool)` - Enable/disable row selection
 - `col_selectable(bool)` - Enable/disable column selection
+- `multiple(bool)` - Allow more than one selected row, and a range of cells with `cell_selectable(true)`
+- `selected_rows(cx)` - Get every selected row in display order
+- `set_selected_rows(rows, cx)` - Replace the selected rows
+- `is_row_selected(row_ix, cx)` - Whether a row is selected, in O(1)
+- `selected_row_count(cx)` - The number of selected rows, in O(1)
+- `selection_events()` - The entity that emits `SelectionChange` when the multiple selection changes
 - `selection()` - Get the current selection as a `TableSelection`
 - `set_selection(selection, cx)` - Set the selection from a `TableSelection`; `TableSelection::None` clears it
 - `selected_cell()` - Get the selected cell; `None` unless a cell is selected
+- `selected_cells()` - Get the rows and columns of the selected cells; `None` unless a cell is selected
 - `set_selected_cell(row_ix, col_ix, cx)` - Select a specific cell
 - `selected_row()` - Get the selected row; `None` unless a row itself is selected
 - `selected_col()` - Get the selected column; `None` unless a column itself is selected

@@ -18,6 +18,7 @@ mod common;
 #[cfg(all(feature = "test-support", feature = "gpui-fast"))]
 mod a11y_text;
 
+#[cfg(feature = "assets")]
 mod assets;
 #[cfg(all(feature = "test-support", feature = "component"))]
 mod collection_steps;
@@ -41,6 +42,8 @@ mod disclosure;
 mod dock;
 #[cfg(all(feature = "driver", feature = "component"))]
 mod driver;
+#[cfg(all(feature = "test-support", feature = "gpui-fast", feature = "component"))]
+mod editor_a11y;
 #[cfg(all(feature = "test-support", feature = "component"))]
 mod environment;
 #[cfg(feature = "test-support")]
@@ -64,6 +67,8 @@ mod menu_a11y;
 mod overlays;
 #[cfg(all(feature = "test-support", feature = "component"))]
 mod painted_text;
+#[cfg(all(feature = "test-support", feature = "component"))]
+mod picker_focus;
 #[cfg(all(feature = "test-support", feature = "gpui-fast", feature = "component"))]
 mod popover_a11y;
 #[cfg(feature = "test-support")]
@@ -85,5 +90,7 @@ mod test_macro;
 mod text_selection;
 #[cfg(all(feature = "test-support", feature = "component"))]
 mod touch_selection;
+#[cfg(all(feature = "test-support", feature = "component"))]
+mod virtual_list_selection;
 #[cfg(feature = "test-support")]
 mod window;
